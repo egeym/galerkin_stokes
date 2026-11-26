@@ -8,7 +8,7 @@ jnp = jax.numpy
 
 from galerkin_stokes import RadialHarmonicGeometry, StokesObject, kim_karrila_tensors  # noqa: E402
 from galerkin_stokes.jax_geometry import JaxGeometry  # noqa: E402
-from galerkin_stokes.optimize import (  # noqa: E402
+from galerkin_stokes.problem import (  # noqa: E402
     ResistanceProblem, VolumeMoments, kim_karrila_tensors_jax, optimize_shape,
     scale_resistance, shift_origin)
 
@@ -154,7 +154,7 @@ from galerkin_stokes.gauge import (  # noqa: E402
 from galerkin_stokes.invariants import (  # noqa: E402
     EPS, affine_rotation, contract, covariant, det, eigenvalues, norm, trace)
 from galerkin_stokes import affine_modes  # noqa: E402
-from galerkin_stokes.optimize import force_free_tensors  # noqa: E402
+from galerkin_stokes.problem import force_free_tensors  # noqa: E402
 
 ROTATION = Rotation.from_rotvec([0.4, -0.7, 0.3]).as_matrix()
 

@@ -46,7 +46,7 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.optimize import minimize
 
-from .optimize import ResistanceProblem, _surface_maps
+from .problem import ResistanceProblem, _surface_maps
 from .solver import StokesObject
 
 jax.config.update("jax_enable_x64", True)

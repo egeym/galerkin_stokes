@@ -76,7 +76,7 @@ def relabeling_directions(geometry, params=None, *, order=None, tolerance=0.05):
     (fractions, directions), sorted ascending, with the directions as
     rows. Directions below tolerance are returned as the third value.
     """
-    from .optimize import _sphere_coordinates
+    from .problem import _sphere_coordinates
 
     params = jnp.asarray(geometry.parameters(params), dtype=float)
     order = order or max(24, 2 * geometry.degree + 8)

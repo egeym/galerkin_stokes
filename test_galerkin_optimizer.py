@@ -8,7 +8,7 @@ jnp = jax.numpy
 
 from galerkin_stokes import StokesObject  # noqa: E402
 from galerkin_stokes.invariants import covariant, trace  # noqa: E402
-from galerkin_stokes.optimize import center_of_reaction, shift_origin  # noqa: E402
+from galerkin_stokes.problem import center_of_reaction, shift_origin  # noqa: E402
 from galerkin_stokes.optimizer import (  # noqa: E402
     MaxExtension, MinGap, Proximal, StokesOptimizer)
 from galerkin_stokes.shapes import Composite, Ellipsoid, Helix, Rod, Surface, rotation  # noqa: E402

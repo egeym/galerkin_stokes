@@ -8,7 +8,7 @@ jnp = jax.numpy
 
 from galerkin_stokes import StokesObject  # noqa: E402
 from galerkin_stokes.jax_geometry import JaxGeometry  # noqa: E402
-from galerkin_stokes.optimize import VolumeMoments  # noqa: E402
+from galerkin_stokes.problem import VolumeMoments  # noqa: E402
 from galerkin_stokes.shapes import (  # noqa: E402
     Composite, Ellipsoid, Helix, Params, RadialHarmonic, Rod, Sphere, rotation,
     _signed_volume)

@@ -10,7 +10,12 @@ There are three layers, each usable on its own:
 |---|---|---|
 | **Shapes** | Smooth surfaces with named parameters: `Sphere`, `Ellipsoid`, `Rod`, `Helix`, `RadialHarmonic`, your own `Surface`, and rigid `Composite` aggregates. Each one can plot, mesh and export STL. | `shapes.py` |
 | **StokesObject** | Solves for the 11×11 grand resistance matrix R, and optionally dR/dp exactly. | `solver.py`, `multipart.py` |
-| **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimizer.py`, `optimize.py`, `invariants.py` |
+| **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimizer.py`, `problem.py`, `invariants.py` |
+
+Everything a script needs imports from the package itself:
+`from galerkin_stokes import Rod, Composite, rotation, StokesObject, StokesOptimizer, MinGap, covariant, contract, trace`.
+The NumPy core loads at once. Names that need JAX load the first time you use
+them.
 
 ---
 
@@ -18,7 +23,7 @@ There are three layers, each usable on its own:
 
 ```sh
 python -m pip install numpy scipy jax numba matplotlib   # numba and matplotlib are optional
-pytest -q                                                # about 75 tests, about 2 minutes
+pytest -q                                                # 81 tests, about 2 minutes
 ```
 
 `galerkin_stokes` itself needs only NumPy and SciPy. The shapes, optimizer,
@@ -32,25 +37,25 @@ Numba speeds up assembly and is used automatically when it is installed.
 ### Shapes and solving
 
 ```python
-from galerkin_stokes import StokesObject, kim_karrila_tensors
-from galerkin_stokes.shapes import Rod
+from galerkin_stokes import Rod, StokesObject
 
 rod = Rod(length=4.0, radius=0.3)
 print(rod.describe())                       # parameters, marking the fixed ones
+rod.check()                                 # self-intersection and overlap check
 
 solver = StokesObject(geometry=rod, response_L=6)
 R = solver.solve({"length": 5.0})           # partial dict, Params, flat vector or None
-blocks = kim_karrila_tensors(R, viscosity=1)
-blocks["A"], blocks["B"], blocks["M"]       # Kim–Karrila tensors, divided by viscosity
-
 R, dR = solver.solve(jacobian=True)         # dR has shape (11, 11, P), exact
+
+t = solver.tensors()                        # exactly what objectives see:
+t["A"], t["B"], t["M"]                      # Kim–Karrila blocks / viscosity, about the
+t["shape_metric"], t["origin_point"]        # center of reaction, plus force-free tensors
 ```
 
 Write your own shape as a JAX map from unit directions to points:
 
 ```python
-import jax.numpy as jnp
-from galerkin_stokes.shapes import Surface
+from galerkin_stokes import Surface
 
 peanut = Surface(lambda d, p: d * (1 + p.bulge * d[:, 2:3] ** 2),
                  {"bulge": 0.4}, degree=4)
@@ -63,7 +68,7 @@ peanut.plot()
 ### Rigid aggregates
 
 ```python
-from galerkin_stokes.shapes import Composite, Rod, rotation
+from galerkin_stokes import Composite, Rod, rotation
 
 two_rods = Composite(
     {"rod1": Rod(3.0, 0.3), "rod2": Rod(2.0, 0.3)},
@@ -82,8 +87,7 @@ any parameter, and parts it leaves out stay where their own maps put them.
 ### Optimizing
 
 ```python
-from galerkin_stokes.invariants import covariant, contract, trace
-from galerkin_stokes.optimizer import StokesOptimizer, MinGap
+from galerkin_stokes import StokesOptimizer, MinGap, covariant, contract, trace
 
 @covariant
 def chirality(A, B, C):
@@ -92,12 +96,24 @@ def chirality(A, B, C):
 opt = StokesOptimizer(two_rods, chirality, maximize=True, response_L=5,
                       penalties=[MinGap(0.4, weight=100)],
                       bounds={"rod1.length": (1, 4), "rod2.length": (1, 4)})
-result = opt.run(maxiter=50)
+result = opt.run(maxiter=50)  # prints its decisions and one line per iteration
 print(result)          # objective, iterations, resolution check, symmetry, gauge, parameters
-result.plot()
+result.plot(); result.plot_history()
 result.params.angle    # optimized named parameters
 result.quantities      # every block at the optimum, as NumPy arrays
+result.save("run.npz") # reload with OptimizationResult.load("run.npz", two_rods)
 ```
+
+At the start, a run prints:
+- what it optimizes, and how long the first solve took, including JAX compilation
+- whether the objective is invariant under rigid motions, and so whether
+  orientation is optimized
+- the origin and volume convention
+- every gauge direction it freezes
+
+Then it prints one line per iteration. Pass `verbose=False` for silence.
+Before the first solve, `run()` calls `shape.check()`. If the objective raises
+an error, the message names the function and the shapes of its arguments.
 
 Objectives can also be plain JAX functions, such as `lambda A: A[0, 0]`. Their
 symmetry is then checked numerically instead of being guaranteed (see
@@ -183,7 +199,7 @@ derivative.
 
 ### 6. What the objective sees
 
-`optimize.ResistanceProblem` turns R and the volume moments into named
+`problem.ResistanceProblem` turns R and the volume moments into named
 quantities. It takes three steps, in order:
 
 1. **Origin: the center of reaction by default.** This is the unique point
@@ -315,10 +331,10 @@ The other controls are:
 - **Numba** compiles assembly and the separable radial Jacobian. JAX shapes
   use the general contraction, whose cost is dominated by evaluating dx/dp at
   every source node.
-- **Source cache.** `source_cache_bytes="auto"` takes half the free memory per
-  solver. With several solvers alive, which includes composites, where each
-  part gets a share, or the resolution check, pass an explicit budget or `0`.
-  Several auto-sized solvers at once can swap.
+- **Source cache.** `source_cache_bytes="auto"` draws from one pool shared by
+  every live solver: half the free memory, minus what other live automatic
+  solvers already hold. Composites, resolution checks and repeated runs cannot
+  overcommit memory. Pass an integer to fix a budget, or `0` to stream.
 - **Caching.** The optimizer solves once per parameter vector, and the
   objective, constraints and gradient share that solve.
 - **Rough costs at response_L = 3, without Numba, on 4 cores:**
@@ -338,8 +354,11 @@ The other controls are:
   very slender shapes need explicit resolution settings.
 - The connection's curvature, the SE(3) holonomy of shape cycles, is not
   computed yet.
-- `optimize_shape` (`optimize.py`) is the earlier, radial-focused interface.
-  `StokesOptimizer` supersedes it for new work.
+- Earlier interfaces still work. These are `optimize_shape`, `JaxGeometry`,
+  `SurfaceMapGeometry`, `galerkin_stokes.optimize` (now `problem`), and
+  `harmonic_jacobian` (now `jacobian`). They live in `galerkin_stokes.legacy`.
+  The keywords `StokesObject(shape_L=..., radius=..., surface=...)` warn and
+  point to `geometry=`.
 
 ## Module map
 
@@ -352,8 +371,10 @@ galerkin_stokes/
   jax_geometry.py  JaxGeometry: any JAX map with a flat parameter vector
   affine.py        affine modes, AffineConfiguration, kim_karrila_tensors
   harmonics.py     real spherical harmonics and sphere rules
-  optimize.py      ResistanceProblem (quantities, symmetry), volume moments,
-                   center of reaction, force-free tensors, optimize_shape
+  problem.py       ResistanceProblem (quantities, symmetry), volume moments,
+                   center of reaction, force-free tensors, resistance_tensors
+  legacy.py        optimize_shape, JaxGeometry, SurfaceMapGeometry
+  optimize.py      alias of problem.py for old scripts
   invariants.py    Covariant wrappers, contract/norm/trace/det/eigenvalues
   gauge.py         radial rotation generators, parity, relabelling detection
   optimizer.py     StokesOptimizer, penalties, automatic gauge detection

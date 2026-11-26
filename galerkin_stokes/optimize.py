@@ -146,20 +146,22 @@ class VolumeMoments:
             def form(params):
                 r = radius + values @ params
                 return r[:, None] * directions, weights * r**3
-        elif isinstance(geometry, JaxGeometry):
+        else:
+            maps = _surface_maps(geometry)
             order = order or max(24, 2 * geometry.degree + 8)
             directions, weights, d_u, d_phi = _sphere_coordinates(order)
-            fn = geometry.fn
 
             def form(params):
-                surface = lambda d: fn(d, params)
-                points, x_u = jax.jvp(surface, (directions,), (d_u,))
-                x_phi = jax.jvp(surface, (directions,), (d_phi,))[1]
-                # d_phi x d_u is the outward normal of the unit sphere.
-                normal = jnp.cross(x_phi, x_u)
-                return points, weights * jnp.sum(points * normal, axis=1)
-        else:
-            raise TypeError("Volume moments need a RadialHarmonicGeometry or a JaxGeometry.")
+                points, fluxes = [], []
+                for fn in maps:
+                    surface = lambda d, fn=fn: fn(d, params)
+                    part, x_u = jax.jvp(surface, (directions,), (d_u,))
+                    x_phi = jax.jvp(surface, (directions,), (d_phi,))[1]
+                    # d_phi x d_u is the outward normal of the unit sphere.
+                    normal = jnp.cross(x_phi, x_u)
+                    points.append(part)
+                    fluxes.append(weights * jnp.sum(part * normal, axis=1))
+                return jnp.concatenate(points), jnp.concatenate(fluxes)
         self.order = order
 
         def moments(params):
@@ -177,6 +179,35 @@ class VolumeMoments:
         if not jacobian:
             return values
         return values, tuple(np.asarray(v) for v in self._jacobian(params))
+
+
+def _surface_maps(geometry):
+    """JAX maps fn(directions, flat params) for each closed surface of a geometry."""
+    if isinstance(geometry, JaxGeometry):
+        return [geometry.fn]
+    if getattr(geometry, "is_composite", False):
+        return [geometry.part_geometry(name)._flat_fn for name in geometry.parts]
+    if hasattr(geometry, "_flat_fn"):
+        return [geometry._flat_fn]
+    raise TypeError("Volume moments need a RadialHarmonicGeometry, a JaxGeometry, or a "
+                    "shape from galerkin_stokes.shapes.")
+
+
+def center_of_reaction(resistance):
+    """The point about which the rotation-translation coupling B is symmetric.
+
+    Moving the origin to c changes B to B - E A with E_ja = eps_ajb c_b, so
+    c solves the three linear equations eps_ijk (B - E A)_jk = 0. It
+    exists and is unique for any body, and depends only on A and B.
+    Works on NumPy or JAX arrays.
+    """
+    xp = jnp if isinstance(resistance, jax.Array) else np
+    epsilon = np.zeros((3, 3, 3))
+    for i, j, k in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        epsilon[i, j, k], epsilon[j, i, k] = 1, -1
+    A, B = resistance[:3, :3], resistance[3:6, :3]
+    matrix = xp.einsum("ijk,ajb,ak->ib", epsilon, epsilon, A)
+    return xp.linalg.solve(matrix, xp.einsum("ijk,jk->i", epsilon, B))
 
 
 def _sphere_coordinates(order):
@@ -242,16 +273,17 @@ class ResistanceProblem:
 
     volume sets the fixed volume; None uses the volume of the first shape
     evaluated, usually the initial guess. Pass volume=False to optimize the
-    raw shape without rescaling. origin is "centroid" or "solver" (the
-    coordinate origin of the geometry), or a fixed three-vector.
+    raw shape without rescaling. origin is "centroid", "reaction" (the
+    center of reaction, where B is symmetric), "solver" (the coordinate
+    origin of the geometry), or a fixed three-vector.
     """
 
     def __init__(self, solver, objective, *, constraints=(), volume=None,
                  origin="centroid", moment_order=None):
         if not solver.geometry.supports_jacobian:
             raise ValueError("The geometry must provide a shape Jacobian.")
-        if isinstance(origin, str) and origin not in ("centroid", "solver"):
-            raise ValueError('origin must be "centroid", "solver" or a three-vector.')
+        if isinstance(origin, str) and origin not in ("centroid", "reaction", "solver"):
+            raise ValueError('origin must be "reaction", "centroid", "solver" or a three-vector.')
         self.solver = solver
         self.functionals = [ResistanceFunctional(objective)] + [
             ResistanceFunctional(c) for c in constraints]
@@ -274,7 +306,10 @@ class ResistanceProblem:
         volume, first, second = moment
         centroid = first / volume
         if isinstance(self.origin, str):
-            origin = centroid if self.origin == "centroid" else jnp.zeros(3)
+            origin = {"centroid": centroid, "solver": jnp.zeros(3),
+                      "reaction": None}[self.origin]
+            if origin is None:
+                origin = center_of_reaction(resistance)
         else:
             origin = jnp.asarray(self.origin)
         resistance = shift_origin(resistance, origin)

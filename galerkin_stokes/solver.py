@@ -11,6 +11,11 @@ from .kernels import njit
 from .kernels import _contract_motion_batch, _inner_stokeslet  # noqa: F401  (None without Numba)
 from .memory import auto_cache_bytes
 
+# Working memory per batch of targets. Larger batches mean fewer geometry
+# calls, which matters for JAX geometries, whose every call has a fixed
+# dispatch cost. Results do not depend on it.
+BATCH_BYTES = 128 * 1024**2
+
 
 class StokesObject:
     """Geometry-agnostic Stokes single-layer Galerkin resistance solver.
@@ -177,7 +182,7 @@ class StokesObject:
             # The general contraction holds several 11x11 and 11xP pair arrays.
             work_columns = 400 + 30 * self.geometry.parameter_count
         bytes_per_target = self._source_table_bytes + 8 * len(self.source_weights) * work_columns
-        self._source_batch_size = max(1, (16 * 1024**2) // bytes_per_target)
+        self._source_batch_size = max(1, BATCH_BYTES // bytes_per_target)
 
     def project_harmonics(self, radius_function, *, quadrature_order=None):
         """Delegate to RadialHarmonicGeometry.project_harmonics."""

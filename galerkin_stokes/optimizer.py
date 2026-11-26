@@ -1,0 +1,417 @@
+"""StokesOptimizer: shape optimization of resistance functionals for any shape.
+
+    from galerkin_stokes.shapes import Composite, Rod, rotation
+    from galerkin_stokes.invariants import covariant, contract, norm, trace
+    from galerkin_stokes.optimizer import StokesOptimizer, MinGap
+
+    @covariant
+    def chirality(B, A, C):
+        return contract("ii", B) ** 2 / (trace(A) * trace(C))
+
+    opt = StokesOptimizer(two_rods, chirality, maximize=True, response_L=5,
+                          penalties=[MinGap(0.3)],
+                          bounds={"angle": (0, 3.14), "rod2.length": (1, 4)})
+    result = opt.run()
+    print(result)            # objective, checks, gauge directions, parameters
+    result.plot()
+
+What it does for you:
+
+* Objectives and constraints are functions of the Kim-Karrila blocks,
+  the force-free connection and shape metric, volume and second moment
+  (see optimize.ResistanceFunctional). Gradients are exact: JAX
+  differentiates the functional and the chain rule runs through the
+  solver's dR/dp.
+* By default tensors are taken about the center of reaction, so they do
+  not depend on where the body sits, and the shape is rescaled to the
+  initial volume, so size cannot be traded for drag.
+* Gauge directions are found automatically. Each parameter direction
+  moves the surface; its normal velocity is compared with the normal
+  velocities of rigid motions (and of dilation when volume is fixed).
+  Directions that only relabel the surface, or that only move it
+  rigidly while the objective is invariant, are gauge. They are frozen
+  with linear equality constraints through the starting point, so the
+  optimizer cannot drift along them or exploit discretization error.
+* Penalties act on the embedded surface (MaxExtension, MinGap) or on the
+  parameters (Roughness, Proximal, ParameterPenalty).
+* After the run, the result reports a resolution check (the objective at
+  response_L + 2) and the symmetry of every functional.
+
+Importing this module imports JAX and enables 64-bit floats.
+"""
+
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from scipy.optimize import minimize
+
+from .optimize import ResistanceProblem, _surface_maps
+from .solver import StokesObject
+
+jax.config.update("jax_enable_x64", True)
+
+
+# ---------------------------------------------------------------- penalties
+
+
+class Penalty:
+    """weight * value(p), with value a JAX function of the flat parameters."""
+
+    weight = 1.0
+
+    def build(self, optimizer):
+        """Return a JAX function of the flat parameter vector."""
+        raise NotImplementedError
+
+    def __repr__(self):
+        return f"{type(self).__name__}(weight={self.weight:g})"
+
+
+class MaxExtension(Penalty):
+    """Squared hinge on surface points farther than r_max from their mean point."""
+
+    def __init__(self, r_max, weight=10.0):
+        self.r_max, self.weight = float(r_max), float(weight)
+
+    def build(self, optimizer):
+        maps, nodes, weights = _nodes(optimizer)
+
+        def value(p):
+            points = jnp.concatenate([fn(nodes, p) for fn in maps])
+            center = jnp.mean(points, axis=0)
+            excess = jnp.maximum(jnp.linalg.norm(points - center, axis=1) - self.r_max, 0)
+            return jnp.sum(jnp.tile(weights, len(maps)) * excess**2)
+
+        return value
+
+
+class MinGap(Penalty):
+    """Squared hinge on node distances between different parts below gap."""
+
+    def __init__(self, gap, weight=10.0):
+        self.gap, self.weight = float(gap), float(weight)
+
+    def build(self, optimizer):
+        maps, nodes, weights = _nodes(optimizer)
+        if len(maps) < 2:
+            raise ValueError("MinGap needs a Composite with at least two parts.")
+
+        def value(p):
+            parts = [fn(nodes, p) for fn in maps]
+            total = 0.0
+            for i in range(len(parts)):
+                for j in range(i + 1, len(parts)):
+                    distance = jnp.linalg.norm(parts[i][:, None] - parts[j][None], axis=-1)
+                    total = total + jnp.sum(jnp.maximum(self.gap - distance, 0) ** 2)
+            return total
+
+        return value
+
+
+class Roughness(Penalty):
+    """Sum over harmonic coefficients of [ell (ell + 1)]**s c_lm**2.
+
+    Works for any shape (or composite part) with a coefficients parameter
+    and shape_modes, such as RadialHarmonic. s = 1 is a Dirichlet (area
+    excess) proxy and s = 2 a bending proxy.
+    """
+
+    def __init__(self, weight=1e-3, s=2):
+        self.weight, self.s = float(weight), float(s)
+
+    def build(self, optimizer):
+        geometry = optimizer.geometry
+        owners = ([(name, part) for name, part in geometry.parts.items()]
+                  if getattr(geometry, "is_composite", False) else [(None, geometry)])
+        terms = [(name, np.array([(l * (l + 1)) ** self.s for l, _ in part.shape_modes]))
+                 for name, part in owners if hasattr(part, "shape_modes")]
+        if not terms:
+            raise ValueError("Roughness needs a shape with harmonic coefficients.")
+
+        def value(p):
+            full = geometry.unflatten(p)
+            return sum(jnp.sum(scale * (full[name] if name else full).coefficients ** 2)
+                       for name, scale in terms)
+
+        return value
+
+
+class Proximal(Penalty):
+    """|p - reference|**2 on the flat free parameters; reference defaults to the start."""
+
+    def __init__(self, weight=1.0, reference=None):
+        self.weight, self.reference = float(weight), reference
+
+    def build(self, optimizer):
+        reference = jnp.asarray(optimizer.geometry.parameters(
+            self.reference if self.reference is not None else optimizer.params0))
+        return lambda p: jnp.sum((p - reference) ** 2)
+
+
+class ParameterPenalty(Penalty):
+    """weight * fn(params), with fn a JAX function of the named Params."""
+
+    def __init__(self, fn, weight=1.0):
+        self.fn, self.weight = fn, float(weight)
+
+    def build(self, optimizer):
+        return lambda p: self.fn(optimizer.geometry.unflatten(p))
+
+
+def _nodes(optimizer):
+    solver = optimizer.solver
+    return _surface_maps(optimizer.geometry), jnp.asarray(solver.targets), \
+        jnp.asarray(solver.weights)
+
+
+# ---------------------------------------------------------------- gauge detection
+
+
+def gauge_directions(geometry, solver, params, *, rigid=True, dilation=True,
+                     tolerance=1e-3):
+    """Find parameter directions that do not change the shape.
+
+    A direction v moves the surface with velocity dx/dp v. Only its normal
+    component changes the shape, and normal components matching a rigid
+    motion (or a dilation) change it only by that motion. The normal
+    fraction is the area integral of the remaining normal velocity
+    squared over that of the full velocity squared. Directions with
+    fraction below tolerance are gauge.
+
+    Returns (fractions, directions, gauge) with directions as rows,
+    sorted by fraction, and gauge the rows below tolerance.
+    """
+    maps = _surface_maps(geometry)
+    params = jnp.asarray(params, dtype=float)
+    nodes = solver.targets
+    # Orthonormal tangent pair at each node of the unit sphere.
+    axis = np.eye(3)[np.argmin(np.abs(nodes), axis=1)]
+    first = np.cross(nodes, axis)
+    first /= np.linalg.norm(first, axis=1)[:, None]
+    second = np.cross(nodes, first)
+    velocities, normals, measures, points = [], [], [], []
+    for fn in maps:
+        surface = lambda d, fn=fn: fn(d, params)
+        x, x1 = jax.jvp(surface, (jnp.asarray(nodes),), (jnp.asarray(first),))
+        x2 = jax.jvp(surface, (jnp.asarray(nodes),), (jnp.asarray(second),))[1]
+        normal = np.array(jnp.cross(x1, x2))
+        area = np.linalg.norm(normal, axis=1)
+        normal /= area[:, None]
+        # Orient outward with the divergence theorem's sign.
+        if np.sum(np.asarray(x) * normal * area[:, None]) < 0:
+            normal = -normal
+        velocities.append(np.asarray(jax.jacfwd(fn, argnums=1)(jnp.asarray(nodes), params)))
+        normals.append(normal)
+        measures.append(solver.weights * area)
+        points.append(np.asarray(x))
+    velocity = np.concatenate(velocities)          # (n, 3, P)
+    normal = np.concatenate(normals)
+    measure = np.concatenate(measures)
+    x = np.concatenate(points)
+    root = np.sqrt(measure)
+    normal_velocity = root[:, None] * np.einsum("nc,ncp->np", normal, velocity)
+    fields = []
+    if rigid:
+        center = np.average(x, axis=0, weights=measure)
+        for e in np.eye(3):
+            fields.append(normal @ e)
+            fields.append(np.einsum("nc,nc->n", normal, np.cross(e, x - center)))
+    if dilation:
+        fields.append(np.einsum("nc,nc->n", normal, x))
+    if fields:
+        basis = np.linalg.qr(root[:, None] * np.array(fields).T)[0]
+        normal_velocity = normal_velocity - basis @ (basis.T @ normal_velocity)
+    total = np.einsum("n,ncp,ncq->pq", measure, velocity, velocity)
+    physical = normal_velocity.T @ normal_velocity
+    factor = np.linalg.cholesky(total + 1e-14 * np.trace(total) * np.eye(len(total)))
+    inverse = np.linalg.inv(factor)
+    fractions, vectors = np.linalg.eigh(inverse @ physical @ inverse.T)
+    vectors = (inverse.T @ vectors).T
+    vectors /= np.linalg.norm(vectors, axis=1)[:, None]
+    return fractions, vectors, vectors[fractions < tolerance]
+
+
+# ---------------------------------------------------------------- optimizer
+
+
+class OptimizationResult:
+    """Everything about one StokesOptimizer run. print() it for a summary."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def plot(self, **kwargs):
+        """Plot the optimized shape at its original (unscaled) size."""
+        return self.geometry.plot(self.params, **kwargs)
+
+    def __repr__(self):
+        lines = [f"StokesOptimizer result: {'converged' if self.success else 'not converged'}"
+                 f" ({self.message})",
+                 f"  objective {self.objective:.6g} (start {self.history[0]:.6g}), "
+                 f"{self.iterations} iterations, {self.solves} solves",
+                 f"  penalties {self.penalty:.3g}",
+                 f"  resolution: objective changes by {self.resolution_change:.2e} "
+                 f"(relative) from response_L {self.response_L} to {self.response_L + 2}",
+                 f"  symmetry of objective: {self.symmetry[0]}"]
+        if len(self.gauge):
+            lines.append(f"  {len(self.gauge)} gauge direction(s) frozen:")
+            for row in self.gauge:
+                top = np.argsort(-np.abs(row))[:3]
+                lines.append("    " + ", ".join(f"{row[k]:+.2f} {self.names[k]}" for k in top))
+        lines.append(self.geometry.describe(self.params))
+        return "\n".join(lines)
+
+
+class StokesOptimizer:
+    """Optimize a resistance functional over a shape's free parameters.
+
+    geometry      a shape from galerkin_stokes.shapes (Surface or Composite),
+                  or any geometry with a shape Jacobian and volume moments.
+    objective     function of named quantities; see ResistanceFunctional.
+                  Mark it with invariants.covariant for rotation invariance
+                  by construction.
+    maximize      maximize instead of minimize.
+    penalties     Penalty objects added to the objective (subtracted when
+                  maximizing).
+    constraints   pairs (functional, "eq" or "ineq") on the same quantities.
+    bounds        {parameter name: (low, high)}; use free_names, for example
+                  "rod2.length" or "separation[2]".
+    volume        "initial" (default) rescales every shape to the starting
+                  volume, a number fixes that volume, None disables it.
+    origin        "reaction" (default), "centroid", "solver" or a 3-vector.
+    gauge         "auto" freezes detected gauge directions, None keeps all.
+    response_L    density resolution; solver_options go to StokesObject.
+    """
+
+    def __init__(self, geometry, objective, *, maximize=False, penalties=(), constraints=(),
+                 bounds=None, volume="initial", origin="reaction", gauge="auto",
+                 response_L=5, solver_options=None, gauge_tolerance=1e-3):
+        self.geometry = geometry
+        self.objective = objective
+        self.maximize = maximize
+        self.penalties = list(penalties)
+        self.constraints = list(constraints)
+        for item in self.constraints:
+            if not (isinstance(item, tuple) and len(item) == 2 and item[1] in ("eq", "ineq")):
+                raise ValueError('Constraints are pairs (function, "eq" or "ineq").')
+        self.bounds = dict(bounds or {})
+        self.volume = None if volume == "initial" else (False if volume is None else volume)
+        self.origin = origin
+        self.gauge = gauge
+        self.gauge_tolerance = gauge_tolerance
+        self.response_L = response_L
+        self.solver_options = dict(solver_options or {})
+        self.solver = StokesObject(geometry=geometry, response_L=response_L,
+                                   **self.solver_options)
+        self.problem = ResistanceProblem(self.solver, objective,
+                                         constraints=[c for c, _ in self.constraints],
+                                         volume=self.volume, origin=origin)
+        self.params0 = None
+        self._penalty = None
+
+    # Evaluation.
+
+    def _penalty_function(self):
+        if self._penalty is None:
+            terms = [(p.weight, p.build(self)) for p in self.penalties]
+            total = lambda v: sum((w * f(v) for w, f in terms), jnp.zeros(()))
+            self._penalty = jax.jit(jax.value_and_grad(total))
+        return self._penalty
+
+    def evaluate(self, params=None):
+        """Objective, its gradient over the flat free parameters, and penalties."""
+        flat = self.geometry.parameters(params)
+        value, gradient = self.problem.value(flat), self.problem.gradient(flat)
+        penalty, penalty_gradient = self._penalty_function()(jnp.asarray(flat))
+        return value, gradient, float(penalty), np.asarray(penalty_gradient)
+
+    def quantities(self, params=None):
+        """All named quantities (Kim-Karrila blocks, connection, ...) at params."""
+        return self.problem.quantities(self.geometry.parameters(params))
+
+    def gauge_report(self, params=None):
+        """(fractions, directions, gauge) from gauge_directions at params."""
+        flat = self.geometry.parameters(params)
+        rigid = all(item["rotation"] and item["translation"]
+                    for item in self.problem.symmetry(flat))
+        return gauge_directions(self.geometry, self.solver, flat, rigid=rigid,
+                                dilation=self.volume is not False,
+                                tolerance=self.gauge_tolerance)
+
+    def check_gradient(self, params=None, step=1e-6, seed=0):
+        """(analytic, finite-difference) directional derivatives of the objective."""
+        return self.problem.check_gradient(self.geometry.parameters(params), step=step,
+                                           seed=seed)
+
+    # Optimization.
+
+    def run(self, params=None, *, maxiter=100, method="SLSQP", tol=None, options=None,
+            callback=None):
+        """Optimize from params (default: the geometry's defaults)."""
+        geometry = self.geometry
+        p0 = np.asarray(geometry.parameters(params), dtype=float)
+        self.params0 = p0
+        self._penalty = None
+        names = geometry.free_names
+        initial = self.problem.value(p0)
+        penalty = self._penalty_function()
+        # SLSQP and L-BFGS-B use absolute tolerances, so scale to order one.
+        scale = max(abs(initial), float(penalty(jnp.asarray(p0))[0]), 1e-300)
+        sign = (-1.0 if self.maximize else 1.0) / scale
+        penalty_sign = 1.0 / scale
+
+        def fun(p):
+            value, gradient = self.problem.value(p), self.problem.gradient(p)
+            extra, extra_gradient = penalty(jnp.asarray(p))
+            return (sign * value + penalty_sign * float(extra),
+                    sign * gradient + penalty_sign * np.asarray(extra_gradient))
+
+        scipy_constraints = [
+            {"type": kind, "fun": lambda p, i=i: self.problem.value(p, i),
+             "jac": lambda p, i=i: self.problem.gradient(p, i)}
+            for i, (_, kind) in enumerate(self.constraints, start=1)]
+        gauge = np.zeros((0, len(p0)))
+        if self.gauge == "auto":
+            gauge = self.gauge_report(p0)[2]
+            if len(gauge):
+                rows = np.linalg.qr(gauge.T)[0].T
+                scipy_constraints.append({"type": "eq", "fun": lambda p: rows @ (p - p0),
+                                          "jac": lambda p: rows})
+        bounds = None
+        if self.bounds:
+            unknown = set(self.bounds) - set(names)
+            if unknown:
+                raise KeyError(f"Unknown bounds {sorted(unknown)}. Free parameters: {names}.")
+            bounds = [self.bounds.get(name, (None, None)) for name in names]
+        history = [initial]
+
+        def record(p, *args):
+            history.append(self.problem.value(np.asarray(p)))
+            if callback is not None:
+                callback(geometry.unflatten(jnp.asarray(p)))
+
+        result = minimize(fun, p0, jac=True, method=method, bounds=bounds, tol=tol,
+                          constraints=scipy_constraints or (),
+                          options={"maxiter": maxiter, **(options or {})}, callback=record)
+        flat = np.asarray(result.x)
+        value, _, extra, _ = self.evaluate(flat)
+        finer = StokesOptimizer(geometry, self.objective, constraints=self.constraints,
+                                volume=self.problem.volume, origin=self.origin, gauge=None,
+                                response_L=self.response_L + 2,
+                                solver_options=self.solver_options)
+        finer_value = finer.problem.value(flat)
+        return OptimizationResult(
+            geometry=geometry, params=geometry.unflatten(jnp.asarray(flat)), flat=flat,
+            objective=value, penalty=extra, history=history, success=bool(result.success),
+            message=str(result.message), iterations=int(getattr(result, "nit", 0)),
+            solves=self.problem.solves, scipy_result=result, gauge=gauge, names=names,
+            symmetry=self.problem.symmetry(flat), response_L=self.response_L,
+            resolution_change=abs(finer_value - value) / max(abs(value), 1e-300),
+            quantities=self.problem.quantities(flat), scale=self.problem.scale(flat),
+            constraints=[self.problem.value(flat, i)
+                         for i in range(1, len(self.constraints) + 1)])
+
+
+__all__ = ["StokesOptimizer", "OptimizationResult", "Penalty", "MaxExtension", "MinGap",
+           "Roughness", "Proximal", "ParameterPenalty", "gauge_directions"]

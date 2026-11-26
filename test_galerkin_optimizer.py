@@ -1,0 +1,73 @@
+"""Tests for StokesOptimizer. Skipped when JAX is not installed."""
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+jnp = jax.numpy
+
+from galerkin_stokes import StokesObject  # noqa: E402
+from galerkin_stokes.invariants import covariant, trace  # noqa: E402
+from galerkin_stokes.optimize import center_of_reaction, shift_origin  # noqa: E402
+from galerkin_stokes.optimizer import (  # noqa: E402
+    MaxExtension, MinGap, Proximal, StokesOptimizer)
+from galerkin_stokes.shapes import Composite, Ellipsoid, Helix, Rod, Surface, rotation  # noqa: E402
+
+FAST = dict(source_cache_bytes=0, use_numba=False)
+DRAG = covariant(lambda A: trace(A))
+AXES_DIRECTION = np.array([1.0, 1.3, 0.8]) / np.linalg.norm([1.0, 1.3, 0.8])
+
+
+def test_center_of_reaction_symmetrizes_b_and_is_covariant():
+    resistance = StokesObject(geometry=Helix(0.6, 1.2, 1.0, 0.2), response_L=3, **FAST).solve()
+    center = center_of_reaction(resistance)
+    coupling = shift_origin(resistance, center)[3:6, :3]
+    assert np.allclose(coupling, coupling.T, atol=1e-12 * np.abs(coupling).max())
+    offset = np.array([0.3, 0.1, -0.2])
+    assert np.allclose(center_of_reaction(shift_origin(resistance, offset)) + offset, center,
+                       atol=1e-12)
+
+
+def test_minimum_drag_ellipsoid_becomes_a_sphere():
+    optimizer = StokesOptimizer(Ellipsoid([1.0, 1.3, 0.8]), DRAG, response_L=3,
+                                solver_options=FAST)
+    analytic, difference = optimizer.check_gradient(step=1e-5)
+    assert np.allclose(analytic, difference, rtol=1e-6)
+    result = optimizer.run(maxiter=20)
+    axes = np.asarray(result.params.axes)
+    assert result.success and np.ptp(axes) < 1e-2 * axes.mean()
+    # Uniform scaling of the axes is a dilation, which fixed volume makes gauge.
+    assert len(result.gauge) == 1 and np.allclose(np.abs(result.gauge[0]),
+                                                  AXES_DIRECTION, atol=1e-6)
+    radius = (1.3 * 0.8) ** (1 / 3)
+    assert np.isclose(result.objective, 18 * np.pi * radius, rtol=1e-4)
+    assert result.resolution_change < 1e-8
+    assert "gauge direction" in repr(result)
+
+
+
+def test_relabeling_parameters_are_detected_as_gauge():
+    relabel = Surface(
+        lambda d, p: p.axes * (d + p.shift) / jnp.linalg.norm(d + p.shift, axis=1, keepdims=True),
+        {"axes": [1.0, 1.3, 0.8], "shift": [0.1, 0.0, 0.0]}, degree=4)
+    fractions, _, gauge = StokesOptimizer(relabel, DRAG, response_L=2,
+                                          solver_options=FAST).gauge_report()
+    assert len(gauge) == 4 and fractions[4] > 0.1
+
+
+def test_penalties_have_exact_gradients():
+    two = Composite({"rod1": Rod(3.0, 0.3), "rod2": Rod(2.0, 0.3)},
+                    params={"separation": [0.8, 0.0, 2.5], "angle": 0.6},
+                    place=lambda p: {"rod2": (rotation([1, 0, 0], p.angle), p.separation)})
+    optimizer = StokesOptimizer(two, DRAG, response_L=2, solver_options=FAST,
+                                penalties=[MinGap(0.9, 5.0), MaxExtension(2.0), Proximal(0.1)])
+    optimizer.params0 = two.parameters(None)
+    penalty = optimizer._penalty_function()
+    p = jnp.asarray(two.parameters(None)) + 0.01
+    value, gradient = penalty(p)
+    assert value > 0
+    step = 1e-6
+    for k in range(len(p)):
+        e = jnp.zeros_like(p).at[k].set(step)
+        fd = (penalty(p + e)[0] - penalty(p - e)[0]) / (2 * step)
+        assert np.isclose(gradient[k], fd, rtol=1e-5, atol=1e-8)

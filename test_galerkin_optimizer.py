@@ -135,3 +135,26 @@ def test_run_rejects_invalid_shapes_before_solving():
     with pytest.raises(ValueError, match="passes through itself"):
         StokesOptimizer(Helix(1.0, 0.5, 2.0, 0.4), DRAG, response_L=2,
                         solver_options=FAST).run(maxiter=1)
+
+
+def test_result_save_load_and_history_plot(tmp_path):
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    shape = Ellipsoid([1.0, 1.3, 0.8])
+    result = StokesOptimizer(shape, DRAG, response_L=2, solver_options=FAST,
+                             verbose=False).run(maxiter=3)
+    result.save(tmp_path / "run.npz")
+    loaded = type(result).load(tmp_path / "run.npz", shape)
+    assert np.allclose(loaded.flat, result.flat) and loaded.history == result.history
+    assert np.allclose(loaded.quantities["A"], result.quantities["A"])
+    assert np.allclose(np.asarray(loaded.params.axes), np.asarray(result.params.axes))
+    result.plot_history().figure.savefig(tmp_path / "history.png")
+    with pytest.raises(ValueError, match="parameters"):
+        type(result).load(tmp_path / "run.npz", Rod(2.0, 0.3))
+
+
+def test_legacy_keywords_warn_and_jacobian_alias():
+    with pytest.warns(DeprecationWarning, match="geometry="):
+        solver = StokesObject(shape_L=1, response_L=2, **FAST)
+    _, jacobian = solver.solve(np.zeros(3), jacobian=True)
+    assert solver.jacobian is jacobian and solver.harmonic_jacobian is jacobian

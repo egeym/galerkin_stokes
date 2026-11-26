@@ -19,6 +19,9 @@ from galerkin_stokes import (
     product_sphere_rule,
 )
 
+# These tests also cover the deprecated shape_L / surface keywords.
+pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
+
 AXES = np.array([1.0, 1.2, 0.8])
 
 

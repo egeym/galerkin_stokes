@@ -71,7 +71,10 @@ class Penalty:
 
 
 class MaxExtension(Penalty):
-    """Squared hinge on surface points farther than r_max from their mean point."""
+    """Squared hinge on surface points farther than r_max from their mean point.
+
+    Example: StokesOptimizer(shape, f, penalties=[MaxExtension(2.0, weight=10)])
+    """
 
     def __init__(self, r_max, weight=10.0):
         self.r_max, self.weight = float(r_max), float(weight)
@@ -89,7 +92,10 @@ class MaxExtension(Penalty):
 
 
 class MinGap(Penalty):
-    """Squared hinge on node distances between different parts below gap."""
+    """Squared hinge on node distances between different parts below gap.
+
+    Example: StokesOptimizer(two_rods, f, penalties=[MinGap(0.4, weight=100)])
+    """
 
     def __init__(self, gap, weight=10.0):
         self.gap, self.weight = float(gap), float(weight)
@@ -246,6 +252,56 @@ class OptimizationResult:
     def plot(self, **kwargs):
         """Plot the optimized shape at its original (unscaled) size."""
         return self.geometry.plot(self.params, **kwargs)
+
+    def plot_history(self, ax=None):
+        """Plot the objective against iteration and return the axes."""
+        import matplotlib.pyplot as plt
+
+        if ax is None:
+            ax = plt.figure().add_subplot()
+        ax.plot(range(len(self.history)), self.history, marker="o")
+        ax.set_xlabel("iteration")
+        ax.set_ylabel("objective")
+        ax.set_title(f"{self.geometry.name}: {'converged' if self.success else self.message}")
+        return ax
+
+    def save(self, path):
+        """Save parameters, history and the final quantities to a .npz file.
+
+        Reload with OptimizationResult.load(path, geometry), passing the same
+        shape so the parameters come back named.
+        """
+        arrays = {f"quantity_{name}": np.asarray(value)
+                  for name, value in self.quantities.items()}
+        np.savez(path, flat=self.flat, history=np.asarray(self.history),
+                 names=np.asarray(self.names), objective=self.objective,
+                 penalty=self.penalty, success=self.success, message=self.message,
+                 iterations=self.iterations, solves=self.solves, scale=self.scale,
+                 response_L=self.response_L, resolution_change=self.resolution_change,
+                 gauge=self.gauge, constraints=np.asarray(self.constraints), **arrays)
+
+    @classmethod
+    def load(cls, path, geometry):
+        """Load a result saved by save(); geometry must have the same free parameters."""
+        data = np.load(path, allow_pickle=False)
+        names = [str(name) for name in data["names"]]
+        if names != geometry.free_names:
+            raise ValueError(f"The saved result has parameters {names}, but the geometry "
+                             f"has {geometry.free_names}.")
+        flat = data["flat"]
+        quantities = {key[len("quantity_"):]: data[key] for key in data.files
+                      if key.startswith("quantity_")}
+        return cls(geometry=geometry, params=geometry.unflatten(jnp.asarray(flat)), flat=flat,
+                   objective=float(data["objective"]), penalty=float(data["penalty"]),
+                   history=list(data["history"]), success=bool(data["success"]),
+                   message=str(data["message"]), iterations=int(data["iterations"]),
+                   solves=int(data["solves"]), scipy_result=None, gauge=data["gauge"],
+                   names=names, symmetry=[{"rotation": None, "translation": None,
+                                           "mirror": "not saved", "covariant": None}],
+                   response_L=int(data["response_L"]),
+                   resolution_change=float(data["resolution_change"]),
+                   quantities=quantities, scale=float(data["scale"]),
+                   constraints=list(data["constraints"]))
 
     def __repr__(self):
         lines = [f"StokesOptimizer result: {'converged' if self.success else 'not converged'}"

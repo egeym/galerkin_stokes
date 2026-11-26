@@ -1,5 +1,7 @@
 """Geometry-agnostic Stokes single-layer Galerkin resistance solver."""
 
+import warnings
+
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 from scipy.linalg import cho_factor, cho_solve
@@ -23,10 +25,19 @@ class StokesObject:
     The surface comes from a Geometry: RadialHarmonicGeometry for
     star-shaped radial coefficients with an analytic shape Jacobian,
     SurfaceMapGeometry for any callable surface map, or your own subclass.
-    For convenience, shape_L and radius build a RadialHarmonicGeometry and
-    surface builds a SurfaceMapGeometry, matching the earlier interface.
-    solve() takes the geometry's shape parameters, if any. The density
-    basis is set independently by response_L.
+    The earlier keywords shape_L and radius (for a RadialHarmonicGeometry)
+    and surface (for a SurfaceMapGeometry) still work but are deprecated;
+    pass geometry= instead. solve() takes the geometry's shape parameters,
+    if any, and stores the last results in resistance_tensor and jacobian.
+    The density basis is set independently by response_L.
+
+    Example:
+
+        from galerkin_stokes import Rod, StokesObject
+        solver = StokesObject(geometry=Rod(4.0, 0.3), response_L=6)
+        R = solver.solve({"length": 5.0})        # 11x11 grand resistance
+        R, dR = solver.solve(jacobian=True)      # dR: (11, 11, parameters)
+        tensors = solver.tensors()               # Kim-Karrila blocks / viscosity
 
     If Numba is installed, use_numba defaults to True. Set it to False to use
     NumPy kernels or to True to require Numba explicitly.
@@ -48,6 +59,12 @@ class StokesObject:
                  surface=None, use_numba=None, cache_surface=False):
         if mesh is not None:
             raise ValueError("Pass a geometry, a surface map, or radial harmonic settings.")
+        if geometry is None and (surface is not None or shape_L is not None
+                                 or radius is not None):
+            warnings.warn("StokesObject(shape_L=..., radius=..., surface=...) is deprecated. "
+                          "Pass geometry=RadialHarmonicGeometry(shape_L, radius) or a shape "
+                          "such as galerkin_stokes.Surface instead.", DeprecationWarning,
+                          stacklevel=2)
         if geometry is None:
             if surface is not None:
                 if shape_L is not None or radius is not None:
@@ -86,7 +103,12 @@ class StokesObject:
                 outer_lebedev_order=outer_lebedev_order, source_cache_bytes=int(share),
                 use_numba=use_numba))
         self.resistance_tensor = None
-        self.harmonic_jacobian = None
+        self.jacobian = None
+
+    @property
+    def harmonic_jacobian(self):
+        """Deprecated alias of jacobian, the last shape Jacobian from solve()."""
+        return self.jacobian
 
     def _separable_jacobian(self):
         return self.geometry.separable_tangents(
@@ -337,11 +359,11 @@ class StokesObject:
         if self._multipart is not None:
             if configuration is not None:
                 raise ValueError("Affine configurations are not supported for composites yet.")
-            self.resistance_tensor, self.harmonic_jacobian = self._multipart.solve(
+            self.resistance_tensor, self.jacobian = self._multipart.solve(
                 params, jacobian)
             if not jacobian:
                 return self.resistance_tensor
-            return self.resistance_tensor, self.harmonic_jacobian
+            return self.resistance_tensor, self.jacobian
         matrix, rhs, target_points = self._assemble(params, configuration)
         if len(self.response_modes) == 1:
             gauge_basis = np.eye(3)
@@ -355,7 +377,7 @@ class StokesObject:
 
         # D.T C pairs the affine test velocity with the solved force density.
         self.resistance_tensor = rhs.T @ density_coefficients
-        self.harmonic_jacobian = None
+        self.jacobian = None
         if not jacobian:
             return self.resistance_tensor
 
@@ -372,7 +394,7 @@ class StokesObject:
         )
         # dR = C.T dD + dD.T C - C.T dK C.
         # Symmetrize the kernel contribution just as in assemble_system.
-        self.harmonic_jacobian = (
+        self.jacobian = (
             data_term + data_term.swapaxes(0, 1)
             - (kernel_term + kernel_term.swapaxes(0, 1)) / 2
         )
@@ -385,11 +407,11 @@ class StokesObject:
                 gauge = self.geometry.gauge_vector(self, params, configuration, target_points)
                 multipliers = gauge @ (rhs - matrix @ density_coefficients) / (gauge @ gauge)
                 pairing = np.einsum("ah,ai->ih", gauge_derivative, density_coefficients)
-                self.harmonic_jacobian -= (
+                self.jacobian -= (
                     pairing[:, None, :] * multipliers[None, :, None]
                     + multipliers[:, None, None] * pairing[None, :, :]
                 )
-        return self.resistance_tensor, self.harmonic_jacobian
+        return self.resistance_tensor, self.jacobian
 
     def tensors(self, params=None, *, origin="reaction", volume=None):
         """Solve and return named tensors exactly as optimizer objectives see them.

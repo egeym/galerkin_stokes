@@ -474,6 +474,13 @@ class Surface(Shape, Geometry):
     A Surface is a Geometry: pass it to StokesObject and call
     solve(params) with None, a partial dict such as {"length": 5.0}, or a
     flat vector in free_names order.
+
+    Example, a peanut whose waist is a parameter:
+
+        peanut = Surface(lambda d, p: d * (1 + p.bulge * d[:, 2:3] ** 2),
+                         {"bulge": 0.4}, degree=4)
+        peanut.check(); peanut.plot()
+        StokesObject(geometry=peanut, response_L=6).solve({"bulge": 0.6})
     """
 
     supports_jacobian = True

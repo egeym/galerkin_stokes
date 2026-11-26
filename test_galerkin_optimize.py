@@ -156,6 +156,9 @@ from galerkin_stokes.invariants import (  # noqa: E402
 from galerkin_stokes import affine_modes  # noqa: E402
 from galerkin_stokes.problem import force_free_tensors  # noqa: E402
 
+# These tests also cover the deprecated shape_L / surface keywords.
+pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
+
 ROTATION = Rotation.from_rotvec([0.4, -0.7, 0.3]).as_matrix()
 
 

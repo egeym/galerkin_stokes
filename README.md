@@ -1,0 +1,362 @@
+# galerkin_stokes
+
+A Galerkin single-layer solver for the Stokes resistance of smooth particles,
+with exact shape derivatives and a shape optimizer for any function of the
+resistance tensor.
+
+There are three layers, each usable on its own:
+
+| Layer | What it is | Module |
+|---|---|---|
+| **Shapes** | Smooth surfaces with named parameters: `Sphere`, `Ellipsoid`, `Rod`, `Helix`, `RadialHarmonic`, your own `Surface`, and rigid `Composite` aggregates. Each one can plot, mesh and export STL. | `shapes.py` |
+| **StokesObject** | Solves for the 11×11 grand resistance matrix R, and optionally dR/dp exactly. | `solver.py`, `multipart.py` |
+| **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimizer.py`, `optimize.py`, `invariants.py` |
+
+---
+
+## Install
+
+```sh
+python -m pip install numpy scipy jax numba matplotlib   # numba and matplotlib are optional
+pytest -q                                                # about 75 tests, about 2 minutes
+```
+
+`galerkin_stokes` itself needs only NumPy and SciPy. The shapes, optimizer,
+invariants and multi-part modules import JAX and turn on 64-bit floats.
+Numba speeds up assembly and is used automatically when it is installed.
+
+---
+
+## Quickstart
+
+### Shapes and solving
+
+```python
+from galerkin_stokes import StokesObject, kim_karrila_tensors
+from galerkin_stokes.shapes import Rod
+
+rod = Rod(length=4.0, radius=0.3)
+print(rod.describe())                       # parameters, marking the fixed ones
+
+solver = StokesObject(geometry=rod, response_L=6)
+R = solver.solve({"length": 5.0})           # partial dict, Params, flat vector or None
+blocks = kim_karrila_tensors(R, viscosity=1)
+blocks["A"], blocks["B"], blocks["M"]       # Kim–Karrila tensors, divided by viscosity
+
+R, dR = solver.solve(jacobian=True)         # dR has shape (11, 11, P), exact
+```
+
+Write your own shape as a JAX map from unit directions to points:
+
+```python
+import jax.numpy as jnp
+from galerkin_stokes.shapes import Surface
+
+peanut = Surface(lambda d, p: d * (1 + p.bulge * d[:, 2:3] ** 2),
+                 {"bulge": 0.4}, degree=4)
+peanut.plot()
+```
+
+`shape.fix("radius")` or `shape.fix(radius=0.2)` holds a parameter constant.
+`shape.free_names` lists the entries of the flat parameter vector.
+
+### Rigid aggregates
+
+```python
+from galerkin_stokes.shapes import Composite, Rod, rotation
+
+two_rods = Composite(
+    {"rod1": Rod(3.0, 0.3), "rod2": Rod(2.0, 0.3)},
+    params={"separation": [0.8, 0.0, 2.5], "angle": 0.6},
+    place=lambda p: {"rod2": (rotation([1, 0, 0], p.angle), p.separation)},
+).fix("rod1.radius", "rod2.radius")
+
+two_rods.free_names   # ['angle', 'rod1.length', 'rod2.length', 'separation[0]', ...]
+two_rods.plot(); two_rods.save_stl("two_rods.stl")
+R = StokesObject(geometry=two_rods, response_L=5).solve()
+```
+
+`place(p)` returns `{part: (rotation matrix, translation)}`. It may depend on
+any parameter, and parts it leaves out stay where their own maps put them.
+
+### Optimizing
+
+```python
+from galerkin_stokes.invariants import covariant, contract, trace
+from galerkin_stokes.optimizer import StokesOptimizer, MinGap
+
+@covariant
+def chirality(A, B, C):
+    return contract("ii", B) ** 2 / (trace(A) * trace(C))
+
+opt = StokesOptimizer(two_rods, chirality, maximize=True, response_L=5,
+                      penalties=[MinGap(0.4, weight=100)],
+                      bounds={"rod1.length": (1, 4), "rod2.length": (1, 4)})
+result = opt.run(maxiter=50)
+print(result)          # objective, iterations, resolution check, symmetry, gauge, parameters
+result.plot()
+result.params.angle    # optimized named parameters
+result.quantities      # every block at the optimum, as NumPy arrays
+```
+
+Objectives can also be plain JAX functions, such as `lambda A: A[0, 0]`. Their
+symmetry is then checked numerically instead of being guaranteed (see
+[Invariant objectives](#invariant-objectives)).
+
+---
+
+## How it works
+
+### 1. The integral equation
+
+A surface X : S² → ℝ³ moves with one of eleven affine boundary velocities
+b_j(x) = U_j + G_j x. These are three translations, three rotations
+(G = [e_k]×) and five symmetric trace-free strains, which are
+Frobenius-orthonormal. The flow is a single layer of Stokeslets,
+
+  ∫_{S²} 𝒢(X(ω) − X(η)) q_j(η) dη = b_j(X(ω)),  𝒢(z) = (I + ẑẑᵀ) / (8πμ|z|),
+
+where q_j = J_X f_j is the force density per unit solid angle. The area factor
+is absorbed into q, so every integral uses sphere weights.
+
+### 2. Galerkin discretization
+
+Expand q_j = Σ_b C_bj φ_b, where φ_b is a real spherical harmonic (degree ≤
+`response_L`) times a Cartesian unit vector. Testing against the same basis gives
+
+  K_ab = ∬ φ_a(ω)·𝒢(X(ω) − X(η)) φ_b(η) dη dω,  D_aj = ∫ φ_a · b_j dω,  K C = D.
+
+- **Outer integral:** a Lebedev rule, or a Gauss–Legendre × trapezoid product rule.
+- **Inner (singular) integral:** a polar rule centred on each target, with
+  t = sin(γ/2). Its Jacobian 4t cancels the 1/|z| singularity.
+- **Pressure gauge:** the density J_X n gives zero velocity everywhere. One
+  linear gauge condition removes it before the Cholesky factorization of K.
+  It never reaches R, because the affine modes are divergence free.
+
+The resistance is the pairing of velocity with force,
+**R = Dᵀ C**, which is symmetric positive definite. `kim_karrila_tensors`
+unpacks R into A, B, B̃, C, G, G̃, H, H̃ and M, lifting the strain indices to
+Cartesian symmetric trace-free pairs.
+
+### 3. Composites
+
+Each part has its own density expansion on its own copy of the sphere, so K is
+block structured:
+
+- **Diagonal blocks** are each part's singular self-interaction. A part solver
+  assembles them exactly as for a single body.
+- **Off-diagonal blocks** couple distinct surfaces. Their kernel is smooth, so
+  the outer product rule integrates it directly.
+- **Gauge:** each part keeps its own pressure null density, so the gauge is
+  block diagonal.
+
+All parts move as one rigid body, so R is still 11×11. Validation: two unit
+spheres translating along their line of centres match the exact
+Stimson–Jeffery drag to 1e-5 at centre distances 4 and 6.
+
+### 4. Exact shape derivatives
+
+Differentiate K C = D. Because K is symmetric, dC drops out:
+
+  dR = Cᵀ dD + dDᵀ C − Cᵀ dK C  (plus a gauge term when the gauge depends on shape).
+
+- **dD** comes from the tangents dx/dp at the targets.
+- **Cᵀ dK C** is contracted directly in the pair loop, without forming dK. Its
+  integrand is linear in the relative motion of each pair.
+- **Composite cross blocks** are differentiated by JAX.
+- **Shape tangents** dx/dp come from JAX (`jacfwd`) for shapes. The radial
+  geometry has them analytically.
+
+### 5. Adjoint gradients (what the optimizer uses)
+
+An objective f(R) only needs df/dp = Σ_ij W_ij dR_ij/dp with W = ∂f/∂R.
+`StokesObject.forward()` solves once. `adjoint_gradient(state, W)` then
+contracts dK only on the span of W:
+
+- Write W = Q (QᵀWQ) Qᵀ, with Q orthonormal of rank r.
+- The kernel contraction then uses the r columns C Q instead of all 11.
+
+The cost falls roughly as (r/11)². For a single entry such as A₁₁ (r = 1), a
+two-rod gradient drops from 12.5 s to 4.6 s. The result matches the full
+Jacobian to 1e-15. JAX supplies W for any objective, so you never write a
+derivative.
+
+### 6. What the objective sees
+
+`optimize.ResistanceProblem` turns R and the volume moments into named
+quantities. It takes three steps, in order:
+
+1. **Origin: the center of reaction by default.** This is the unique point
+   about which B is symmetric. It depends only on A and B, so the tensors are
+   independent of where the body sits. The alternatives are `"centroid"`,
+   `"solver"` or a fixed point. The shift is R → TᵀRT, where mode j picks up the
+   translation −G_j c.
+2. **Fixed volume, by rescaling.** Each trial shape is scaled by
+   s = (V₀/V)^{1/3}, and R follows the Stokes scaling law
+   R_ij → s^{k_i+k_j−1} R_ij, with k = 1 for translations and k = 2 for
+   rotations and strains. This needs no extra solve and no constraint.
+3. **Exact moments.** Volume and second moments come from the divergence
+   theorem as surface integrals of x(x·n), with JAX surface tangents.
+
+| Name | Meaning |
+|---|---|
+| `A B B_tilde C G G_tilde H H_tilde M` | Kim–Karrila blocks / μ |
+| `shape_metric` | R_ss − R_sr R_rr⁻¹ R_rs, the dissipation of force- and torque-free strain (rank 4) |
+| `connection_U`, `connection_Omega` | R_rr⁻¹ R_rs, lifted to Cartesian strain indices (rank 3) |
+| `R` | the raw 11×11 matrix / μ |
+| `volume`, `centroid`, `second_moment` | geometry of the normalized shape |
+| `params` | raw parameters, for regularizers (not allowed in covariant objectives) |
+
+**Sign convention for the connection.** The solver prescribes the material
+velocity of the surface. A body that deforms with velocity gradient Ė is force-
+and torque-free when it also moves rigidly with U = −connection_U : Ė and
+Ω = −connection_Omega : Ė. A rigid particle in an ambient strain E∞ has the
+opposite slip, so it moves with U = +connection_U : E∞.
+
+### 7. Gauge symmetry
+
+The physical symmetry is relabelling of the sphere, times rigid motions, times
+scale (once volume is fixed). R transforms by congruence
+R → Λ R Λᵀ under rotations and mirrors, where rotations are pseudovectors. It
+transforms by TᵀRT under translations, and it is invariant under relabelling in
+the continuum. Relabelling invariance only holds after discretization at the
+convergence rate, which makes a useful resolution test.
+
+Parameters see only part of this group:
+
+- **Radial shapes:** rotations act exactly (Wigner-D) and there is no
+  relabelling. Translation is not exact, because it moves the ray origin.
+- **JAX maps:** these may contain pure relabelling directions, which the
+  optimizer could exploit through discretization error.
+
+`StokesOptimizer` finds gauge directions automatically at the starting point:
+
+1. Each parameter direction v moves the surface with velocity (dx/dp) v. Only
+   its normal component changes the shape.
+2. Remove from that normal velocity its projection onto the normal velocities of
+   the six rigid motions, if the objective is rotation and translation
+   invariant, and of dilation, if volume is fixed.
+3. Directions whose remaining normal energy is below `gauge_tolerance` of their
+   total energy are gauge. They either only relabel, or only move the body
+   rigidly or rescale it.
+4. Gauge directions are frozen by linear equality constraints through the
+   start. The optimizer then cannot drift along them or exploit quadrature
+   error.
+
+For example, uniform scaling of an ellipsoid's axes is found as a dilation, and
+the shift parameters of a relabelled sphere are found as relabelling. See
+`opt.gauge_report()`.
+
+### 8. Invariant objectives
+
+Mark an objective `@covariant`, and it receives each tensor as a `Covariant`
+wrapper. A wrapper can't be indexed or converted to an array. You can add and
+subtract wrappers, transpose them, and scale them by scalars. A number comes out
+only through:
+
+| Function | Result |
+|---|---|
+| `contract("ij,ij", A, A)` | full δ contraction. `EPS` is the Levi-Civita tensor. Every index must appear exactly twice. |
+| `norm(T)` | Frobenius norm of any block |
+| `trace(T, n)`, `det(T)`, `eigenvalues(T)` | conjugation invariants of rank-2 blocks |
+
+Any function of these scalars stays invariant, including ratios, logs, sqrt
+and max. So the objective is SO(3)-invariant by construction. By the first
+fundamental theorem of invariant theory, δ/ε contractions span every polynomial
+invariant.
+
+Mirror parity is (−1) raised to the number of pseudotensor operands
+(B, B̃, H, H̃, connection_Omega, EPS). `ResistanceProblem.symmetry()` checks
+every functional, covariant or not, under random rotations, inversion and
+origin shifts. It reports rotation and translation invariance and mirror
+parity (`even`, `odd` or `neither`). Plain functions like `A[0, 0]` or
+`max(diag C)` are reported as not invariant. For them, rigid motions are not
+treated as gauge, because orientation is a real design variable.
+
+### 9. Penalties and constraints
+
+Penalties are added to the objective, and subtracted when maximizing. JAX
+differentiates all of them.
+
+| Penalty | Formula | Acts on |
+|---|---|---|
+| `MaxExtension(r_max, w)` | Σ max(0, \|x − x̄\| − r_max)² | surface nodes (convex in x) |
+| `MinGap(gap, w)` | Σ max(0, gap − \|x_i − x_j\|)² between parts | composite surfaces |
+| `Roughness(w, s)` | Σ [ℓ(ℓ+1)]ˢ c_ℓm² | harmonic coefficients (s=1 area, s=2 bending proxy) |
+| `Proximal(w, ref)` | \|p − p_ref\|² | flat parameters |
+| `ParameterPenalty(fn, w)` | fn(Params) | anything you write |
+
+The other controls are:
+
+- **Constraints** are pairs `(functional, "eq" | "ineq")` on the same named
+  quantities as objectives.
+- **Bounds** are given by name, for example `{"rod2.length": (1, 4)}`.
+- **Fixed volume** is on by default, through rescaling.
+- **Method:** SLSQP is the default.
+
+### 10. Checks on every result
+
+- **Resolution:** the objective is re-evaluated at `response_L + 2`, and the
+  relative change is reported. If it isn't small, raise `response_L`.
+- **Symmetry** of every functional (see above).
+- **Gauge:** the directions that were frozen, named by their largest parameter
+  loadings.
+- **Near contact:** composites warn when parts come within two node spacings of
+  each other.
+
+---
+
+## Performance tips
+
+- **Resolution.** `response_L` sets the density degree, and the quadrature
+  order defaults to `max(12, 2·max(degree, response_L) + 4)`. Long, thin shapes
+  such as helices and high aspect-ratio rods need a higher `response_L` and
+  `quadrature_order`. Confirm with the resolution check.
+- **Numba** compiles assembly and the separable radial Jacobian. JAX shapes
+  use the general contraction, whose cost is dominated by evaluating dx/dp at
+  every source node.
+- **Source cache.** `source_cache_bytes="auto"` takes half the free memory per
+  solver. With several solvers alive, which includes composites, where each
+  part gets a share, or the resolution check, pass an explicit budget or `0`.
+  Several auto-sized solvers at once can swap.
+- **Caching.** The optimizer solves once per parameter vector, and the
+  objective, constraints and gradient share that solve.
+- **Rough costs at response_L = 3, without Numba, on 4 cores:**
+  - a rod solve takes under 1 s
+  - a helix gradient takes about 3 s
+  - a two-rod gradient takes about 5 s
+
+## Known limits
+
+- Composites don't yet support `AffineConfiguration` (time-stepping), and cross
+  blocks lose accuracy near contact. There is no near-singular quadrature yet.
+- The gauge slice is linear and computed once at the starting point. For long
+  runs that move far, restart from the result to re-slice.
+- `RadialHarmonicGeometry` with `shape_L=0` (no shape parameters) fails in
+  `solve()`. This bug predates this work and was left unfixed.
+- Helix and rod defaults cap the quadrature hint (`shapes.MAX_DEGREE_HINT`), so
+  very slender shapes need explicit resolution settings.
+- The connection's curvature, the SE(3) holonomy of shape cycles, is not
+  computed yet.
+- `optimize_shape` (`optimize.py`) is the earlier, radial-focused interface.
+  `StokesOptimizer` supersedes it for new work.
+
+## Module map
+
+```
+galerkin_stokes/
+  solver.py        StokesObject: assembly, solve, Jacobian, forward/adjoint_gradient
+  multipart.py     block system for Composite shapes
+  geometry.py      Geometry interface, RadialHarmonicGeometry, SurfaceMapGeometry
+  shapes.py        named-parameter JAX shapes, Composite, plot/mesh/STL
+  jax_geometry.py  JaxGeometry: any JAX map with a flat parameter vector
+  affine.py        affine modes, AffineConfiguration, kim_karrila_tensors
+  harmonics.py     real spherical harmonics and sphere rules
+  optimize.py      ResistanceProblem (quantities, symmetry), volume moments,
+                   center of reaction, force-free tensors, optimize_shape
+  invariants.py    Covariant wrappers, contract/norm/trace/det/eigenvalues
+  gauge.py         radial rotation generators, parity, relabelling detection
+  optimizer.py     StokesOptimizer, penalties, automatic gauge detection
+  kernels.py       optional Numba kernels
+  memory.py        free-memory probing for cache sizing
+```

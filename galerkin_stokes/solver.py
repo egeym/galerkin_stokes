@@ -66,6 +66,19 @@ class StokesObject:
         self.translations, self.gradients = affine_modes()
         self._setup_quadrature(response_L, quadrature_order, outer_lebedev_order)
         self._setup_source_cache(source_cache_bytes)
+        self._multipart = None
+        if getattr(geometry, "is_composite", False):
+            # Rigid aggregates solve a block system with one solver per part.
+            from .multipart import MultiPartSystem
+
+            share = self.source_cache_bytes // len(geometry.parts)
+            self._multipart = MultiPartSystem(self, dict(
+                viscosity=viscosity, response_L=response_L,
+                # Every part shares one quadrature so cross blocks pair nodes.
+                quadrature_order=quadrature_order or max(
+                    12, 2 * max(geometry.degree, response_L) + 4),
+                outer_lebedev_order=outer_lebedev_order, source_cache_bytes=int(share),
+                use_numba=use_numba))
         self.resistance_tensor = None
         self.harmonic_jacobian = None
 
@@ -313,6 +326,14 @@ class StokesObject:
         if jacobian and not self.geometry.supports_jacobian:
             raise ValueError("This geometry does not provide a shape Jacobian.")
         params = self.geometry.parameters(params)
+        if self._multipart is not None:
+            if configuration is not None:
+                raise ValueError("Affine configurations are not supported for composites yet.")
+            self.resistance_tensor, self.harmonic_jacobian = self._multipart.solve(
+                params, jacobian)
+            if not jacobian:
+                return self.resistance_tensor
+            return self.resistance_tensor, self.harmonic_jacobian
         matrix, rhs, target_points = self._assemble(params, configuration)
         if len(self.response_modes) == 1:
             gauge_basis = np.eye(3)

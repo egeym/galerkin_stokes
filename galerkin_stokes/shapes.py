@@ -524,7 +524,7 @@ def rotation(axis, angle):
     return jnp.eye(3) + jnp.sin(angle) * cross + (1 - jnp.cos(angle)) * cross @ cross
 
 
-class Composite(Shape):
+class Composite(Shape, Geometry):
     """Rigidly connected parts, placed by parameter-dependent rigid transforms.
 
     parts maps names to Surface objects. params holds the composite's own
@@ -561,6 +561,26 @@ class Composite(Shape):
         self._layout()
         self.degree = max(part.degree for part in self.parts.values())
 
+    is_composite = True
+    supports_jacobian = True
+
+    def parameters(self, params):
+        return np.asarray(self.flatten(self.full(params)), dtype=float)
+
+    def points(self, directions, values, params):
+        raise TypeError("A Composite has one surface per part; use part_points(), or solve "
+                        "it with StokesObject, which assembles the parts together.")
+
+    def part_geometry(self, name):
+        """The placed part name as a Surface over the composite's parameters."""
+        if name not in self.parts:
+            raise KeyError(f"No part {name!r}. Parts are {list(self.parts)}.")
+        view = Surface(lambda d, p: self.part_points(d, p, only=name)[name], self.defaults,
+                       degree=self.parts[name].degree, name=f"{self.name}.{name}")
+        view.fixed = self.fixed
+        view._layout()
+        return view
+
     def placements(self, params=None):
         """Return {part name: (rotation, translation)} for every part."""
         params = self.full(params)
@@ -574,9 +594,11 @@ class Composite(Shape):
             out[key] = (jnp.asarray(matrix, dtype=float), jnp.asarray(shift, dtype=float))
         return out
 
-    def part_points(self, directions, params):
+    def part_points(self, directions, params, only=None):
         out = {}
         for key, (matrix, shift) in self.placements(params).items():
+            if only is not None and key != only:
+                continue
             points = self.parts[key].fn(directions, params[key])
             out[key] = points @ matrix.T + shift
         return out

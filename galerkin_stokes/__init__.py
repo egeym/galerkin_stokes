@@ -13,6 +13,7 @@ Modules:
     invariants  covariant objectives: contract, norm, trace, det, eigenvalues (JAX)
     shapes      Sphere, Ellipsoid, Rod, Helix, RadialHarmonic, Surface, Composite
                 with named parameters, plot, mesh and STL export (JAX)
+    multipart   block solve for Composite shapes, used by StokesObject (JAX)
     gauge       rotations, parity and relabelings acting on shape parameters (JAX)
 """
 

@@ -1,0 +1,6 @@
+# Local scratch work, never committed
+scratch/
+__pycache__/
+.pytest_cache/
+.DS_Store
+*.npz

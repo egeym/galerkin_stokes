@@ -1,0 +1,25 @@
+"""Stokes single-layer Galerkin resistance solver on sphere-parameterized surfaces.
+
+Modules:
+    solver      StokesObject, the geometry-agnostic Galerkin solver
+    geometry    Geometry interface, RadialHarmonicGeometry, SurfaceMapGeometry
+    harmonics   real spherical harmonics and sphere quadrature
+    affine      affine modes, AffineConfiguration, Kim-Karrila unpacking
+    kernels     optional Numba kernels
+    memory      free-memory probing for automatic cache sizing
+    jax_geometry  JaxGeometry (imports JAX; not loaded by this package)
+"""
+
+from .affine import AffineConfiguration, affine_modes, kim_karrila_tensors
+from .geometry import Geometry, RadialHarmonicGeometry, SurfaceMapGeometry
+from .harmonics import coordinate_products, harmonics, product_sphere_rule
+from .kernels import njit
+from .memory import FALLBACK_CACHE_BYTES, auto_cache_bytes, available_memory_bytes
+from .solver import StokesObject
+
+__all__ = [
+    "AffineConfiguration", "FALLBACK_CACHE_BYTES", "Geometry", "RadialHarmonicGeometry",
+    "StokesObject", "SurfaceMapGeometry", "affine_modes", "auto_cache_bytes",
+    "available_memory_bytes", "coordinate_products", "harmonics", "kim_karrila_tensors",
+    "njit", "product_sphere_rule",
+]

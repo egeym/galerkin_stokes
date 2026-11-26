@@ -1,0 +1,582 @@
+"""User-facing smooth shapes with named parameters, built on JAX.
+
+A shape is a smooth map from unit directions on S^2 to points on a closed
+surface. Its parameters are named, may be nested, and may be scalars or
+vectors:
+
+    rod = Rod(length=4.0, radius=0.3)
+    rod.params                  # Params(length=4.0, radius=0.3)
+    StokesObject(geometry=rod, response_L=6).solve({"length": 5.0})
+
+Primitives are Sphere, Ellipsoid, Rod, Helix and RadialHarmonic. Surface
+wraps your own map fn(directions, p), where p is a Params with attribute
+access (p.length). Each primitive is a Geometry, so StokesObject solves it
+directly, with the shape Jacobian from JAX. Composite places several
+parts rigidly, with placements that may depend on parameters; the
+multi-part solver comes in a later phase.
+
+Every shape has plot(params), mesh(params) and save_stl(path, params).
+Parameters can be fixed with fix("radius") or fix("rod1.radius"), which
+removes them from the solver's (and optimizer's) parameter vector.
+
+Every primitive map is analytic in the direction, including the rod and
+helix end caps, so the Galerkin solve converges spectrally. The Rod
+profile is rho**2 / radius**2 + (2 z / length)**(2 m) = 1, which is
+written as rho = radius * sqrt(sum_{k<m} u**(2k)) * sin(polar) with
+u = cos(polar). m is chosen so the end caps have length comparable to the
+radius.
+
+Importing this module imports JAX and enables 64-bit floats.
+"""
+
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from .geometry import Geometry
+from .harmonics import harmonics
+
+jax.config.update("jax_enable_x64", True)
+
+# Default quadrature grows as 2 * degree + 4. Long, thin shapes need more
+# resolution than this cap gives; pass quadrature_order and response_L to
+# StokesObject and check convergence by raising both.
+MAX_DEGREE_HINT = 12
+
+
+# ---------------------------------------------------------------- parameters
+
+
+@jax.tree_util.register_pytree_node_class
+class Params(dict):
+    """A dict of named parameters with attribute access, usable as a JAX pytree.
+
+    Values are floats, arrays or nested Params.
+    """
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(f"No parameter {name!r}. Parameters are {sorted(self)}.") \
+                from None
+
+    def tree_flatten(self):
+        keys = sorted(self)
+        return [self[k] for k in keys], keys
+
+    @classmethod
+    def tree_unflatten(cls, keys, values):
+        return cls(zip(keys, values))
+
+    def __repr__(self):
+        items = ", ".join(f"{k}={_format(v)}" for k, v in sorted(self.items()))
+        return f"Params({items})"
+
+
+def _format(value):
+    if isinstance(value, Params):
+        return repr(value)
+    array = np.asarray(value)
+    return f"{float(array):.6g}" if array.ndim == 0 else np.array2string(array, precision=4)
+
+
+def _as_params(values):
+    """Convert a nested dict to Params of float arrays."""
+    out = Params()
+    for key, value in values.items():
+        if "." in key:
+            raise ValueError(f"Parameter names cannot contain '.', got {key!r}.")
+        out[key] = _as_params(value) if isinstance(value, dict) else jnp.asarray(
+            value, dtype=float)
+    return out
+
+
+def _leaves(params, prefix=""):
+    """Yield (dotted path, value) for every leaf, in sorted order."""
+    for key in sorted(params):
+        value = params[key]
+        path = f"{prefix}{key}"
+        if isinstance(value, dict):
+            yield from _leaves(value, path + ".")
+        else:
+            yield path, value
+
+
+def _set(params, path, value):
+    keys = path.split(".")
+    node = params
+    for key in keys[:-1]:
+        node = node[key]
+    node[keys[-1]] = value
+
+
+def _get(params, path):
+    node = params
+    for key in path.split("."):
+        node = node[key]
+    return node
+
+
+def _copy(params):
+    return Params({k: _copy(v) if isinstance(v, dict) else v for k, v in params.items()})
+
+
+# ---------------------------------------------------------------- base class
+
+
+class Shape:
+    """Named parameters, free/fixed bookkeeping, meshing and plotting."""
+
+    def __init__(self, params, name=None):
+        self.defaults = _as_params(params)
+        self.name = name or type(self).__name__
+        self.fixed = frozenset()
+        self._layout()
+
+    def _layout(self):
+        self.free = [(path, np.shape(value)) for path, value in _leaves(self.defaults)
+                     if path not in self.fixed]
+        self.parameter_count = int(sum(math.prod(shape) for _, shape in self.free))
+
+    @property
+    def params(self):
+        """The default parameters, as Params."""
+        return _copy(self.defaults)
+
+    @property
+    def free_names(self):
+        """One dotted name per entry of the flat parameter vector."""
+        names = []
+        for path, shape in self.free:
+            size = math.prod(shape)
+            names += [path] if shape == () else [f"{path}[{i}]" for i in range(size)]
+        return names
+
+    def fix(self, *paths, **values):
+        """Return a copy with these parameters fixed, optionally at new values.
+
+        shape.fix("radius") keeps the default; shape.fix(radius=0.2) sets it.
+        Nested names use dots: composite.fix("rod1.radius").
+        """
+        shape = self._clone()
+        for path in paths + tuple(values):
+            _get(shape.defaults, path)  # raises KeyError for unknown names
+        for path, value in values.items():
+            _set(shape.defaults, path, jnp.asarray(value, dtype=float))
+        shape.fixed = self.fixed | set(paths) | set(values)
+        shape._layout()
+        return shape
+
+    def free_all(self):
+        """Return a copy with every parameter free."""
+        shape = self._clone()
+        shape.fixed = frozenset()
+        shape._layout()
+        return shape
+
+    def _clone(self):
+        shape = object.__new__(type(self))
+        shape.__dict__.update(self.__dict__)
+        shape.defaults = _copy(self.defaults)
+        return shape
+
+    # Conversions between the flat solver vector and named parameters.
+
+    def flatten(self, params):
+        """Flat vector of the free parameters, in free_names order."""
+        full = self.full(params)
+        return jnp.concatenate([jnp.ravel(_get(full, path)) for path, _ in self.free]) \
+            if self.free else jnp.zeros(0)
+
+    def unflatten(self, vector):
+        """Params from a flat vector of free parameters, with fixed ones at defaults."""
+        params = _copy(self.defaults)
+        offset = 0
+        for path, shape in self.free:
+            size = math.prod(shape)
+            _set(params, path, jnp.reshape(vector[offset:offset + size], shape))
+            offset += size
+        return params
+
+    def full(self, params=None):
+        """Complete Params from None, a partial dict, Params, or a flat vector."""
+        if params is None:
+            return _copy(self.defaults)
+        if isinstance(params, dict):
+            out = _copy(self.defaults)
+            for path, value in _leaves(params):
+                try:
+                    old = _get(out, path)
+                except KeyError:
+                    raise KeyError(f"{self.name} has no parameter {path!r}. "
+                                   f"Free parameters: {self.free_names}.") from None
+                value = jnp.asarray(value, dtype=float)
+                if value.shape != np.shape(old):
+                    raise ValueError(f"{path} has shape {np.shape(old)}, got {value.shape}.")
+                if path in self.fixed and not np.array_equal(np.asarray(value), np.asarray(old)):
+                    raise ValueError(f"{path} is fixed. Use free_all() or fix({path}=...).")
+                _set(out, path, value)
+            return out
+        vector = jnp.asarray(params, dtype=float)
+        if vector.shape != (self.parameter_count,):
+            raise ValueError(f"{self.name} has {self.parameter_count} free parameters "
+                             f"({self.free_names}), got shape {vector.shape}.")
+        return self.unflatten(vector)
+
+    def describe(self, params=None):
+        """A readable table of parameters, marking fixed ones."""
+        lines = [f"{self.name}:"]
+        for path, value in _leaves(self.full(params)):
+            flag = " (fixed)" if path in self.fixed else ""
+            lines.append(f"  {path:24s} {_format(value)}{flag}")
+        return "\n".join(lines)
+
+    # Surface sampling, overridden by subclasses.
+
+    def part_points(self, directions, params):
+        """Return {part name: (n, 3) points} for unit directions and full Params."""
+        raise NotImplementedError
+
+    def mesh(self, params=None, resolution=32):
+        """Triangulate the surface: returns (vertices, faces) as NumPy arrays.
+
+        resolution is the number of latitude rings. Faces are outward
+        oriented. A composite returns all parts in one mesh.
+        """
+        directions, faces = _sphere_mesh(resolution)
+        parts = self.part_points(jnp.asarray(directions), self.full(params))
+        vertices, all_faces, offset = [], [], 0
+        for points in parts.values():
+            points = np.asarray(points)
+            part_faces = faces
+            if _signed_volume(points, faces) < 0:
+                part_faces = faces[:, ::-1]
+            vertices.append(points)
+            all_faces.append(part_faces + offset)
+            offset += len(points)
+        return np.vstack(vertices), np.vstack(all_faces)
+
+    def save_stl(self, path, params=None, resolution=48):
+        """Write an ASCII STL of the surface."""
+        vertices, faces = self.mesh(params, resolution)
+        with open(path, "w") as handle:
+            handle.write(f"solid {self.name}\n")
+            for face in faces:
+                a, b, c = vertices[face]
+                normal = np.cross(b - a, c - a)
+                normal = normal / (np.linalg.norm(normal) or 1)
+                handle.write(f"facet normal {normal[0]:.9g} {normal[1]:.9g} {normal[2]:.9g}\n"
+                             " outer loop\n")
+                for vertex in (a, b, c):
+                    handle.write(f"  vertex {vertex[0]:.9g} {vertex[1]:.9g} {vertex[2]:.9g}\n")
+                handle.write(" endloop\nendfacet\n")
+            handle.write(f"endsolid {self.name}\n")
+
+    def plot(self, params=None, *, ax=None, resolution=32, backend="matplotlib",
+             color=None, alpha=1.0, show_labels=False):
+        """Draw the surface and return the matplotlib axes (or pyvista plotter).
+
+        backend="pyvista" uses pyvista if it is installed. show_labels draws
+        the sphere's latitude and longitude lines mapped onto the surface,
+        which shows how the parameterization spreads points.
+        """
+        vertices, faces = self.mesh(params, resolution)
+        if backend == "pyvista":
+            import pyvista
+
+            cells = np.hstack([np.full((len(faces), 1), 3), faces]).ravel()
+            plotter = pyvista.Plotter()
+            plotter.add_mesh(pyvista.PolyData(vertices, cells), color=color or "tan",
+                             opacity=alpha, show_edges=show_labels)
+            return plotter
+        if backend != "matplotlib":
+            raise ValueError('backend must be "matplotlib" or "pyvista".')
+        import matplotlib.pyplot as plt
+
+        if ax is None:
+            ax = plt.figure().add_subplot(projection="3d")
+        ax.plot_trisurf(vertices[:, 0], vertices[:, 1], vertices[:, 2], triangles=faces,
+                        color=color or "tan", alpha=alpha, linewidth=0.2 if show_labels else 0,
+                        edgecolor="k" if show_labels else None, shade=True)
+        low, high = vertices.min(axis=0), vertices.max(axis=0)
+        center, half = (low + high) / 2, (high - low).max() / 2
+        ax.set_xlim(center[0] - half, center[0] + half)
+        ax.set_ylim(center[1] - half, center[1] + half)
+        ax.set_zlim(center[2] - half, center[2] + half)
+        ax.set_box_aspect((1, 1, 1))
+        ax.set_xlabel("x"), ax.set_ylabel("y"), ax.set_zlabel("z")
+        ax.set_title(self.name)
+        return ax
+
+    def __repr__(self):
+        return f"{self.name}({self.full()!r})"
+
+
+def _sphere_mesh(rings):
+    """Latitude-longitude triangulation of S^2 with poles: (directions, faces)."""
+    polar = np.pi * np.arange(1, rings) / rings
+    azimuth = 2 * np.pi * np.arange(2 * rings) / (2 * rings)
+    count = len(azimuth)
+    grid = np.stack([np.outer(np.sin(polar), np.cos(azimuth)),
+                     np.outer(np.sin(polar), np.sin(azimuth)),
+                     np.outer(np.cos(polar), np.ones(count))], axis=-1).reshape(-1, 3)
+    directions = np.vstack([[0, 0, 1], grid, [0, 0, -1]])
+    south = len(directions) - 1
+    index = lambda ring, j: 1 + ring * count + j % count
+    faces = [[0, index(0, j), index(0, j + 1)] for j in range(count)]
+    for ring in range(rings - 2):
+        for j in range(count):
+            a, b = index(ring, j), index(ring, j + 1)
+            c, d = index(ring + 1, j), index(ring + 1, j + 1)
+            faces += [[a, c, b], [b, c, d]]
+    faces += [[south, index(rings - 2, j + 1), index(rings - 2, j)] for j in range(count)]
+    return directions, np.array(faces)
+
+
+def _signed_volume(vertices, faces):
+    a, b, c = vertices[faces[:, 0]], vertices[faces[:, 1]], vertices[faces[:, 2]]
+    return np.einsum("ij,ij->", a, np.cross(b, c)) / 6
+
+
+# ---------------------------------------------------------------- single surfaces
+
+
+class Surface(Shape, Geometry):
+    """A smooth closed surface x = fn(directions, p) with named parameters.
+
+    fn takes unit directions of shape (n, 3) and Params p, uses jax.numpy,
+    and returns points of shape (n, 3). It should be smooth in the
+    direction (a smooth function of the Cartesian components) for spectral
+    convergence, and one-to-one onto a simple closed surface. degree is a
+    harmonic degree hint for the solver's default quadrature order.
+
+    A Surface is a Geometry: pass it to StokesObject and call
+    solve(params) with None, a partial dict such as {"length": 5.0}, or a
+    flat vector in free_names order.
+    """
+
+    supports_jacobian = True
+
+    def __init__(self, fn, params, *, degree=4, name=None):
+        if not callable(fn):
+            raise TypeError("fn must be callable as fn(directions, params).")
+        Shape.__init__(self, params, name)
+        self.fn = fn
+        self.degree = int(degree)
+        self._compile()
+
+    def _layout(self):
+        Shape._layout(self)
+        self._compile()
+
+    def _compile(self):
+        if not hasattr(self, "fn"):
+            return
+        flat = lambda d, v: self.fn(d, self.unflatten(v))
+        self._flat_fn = flat
+        self._points = jax.jit(flat)
+        self._tangents = jax.jit(
+            lambda d, v: jnp.swapaxes(jax.jacfwd(flat, argnums=1)(d, v), 1, 2))
+
+    # Geometry interface used by StokesObject.
+
+    def parameters(self, params):
+        return np.asarray(self.flatten(self.full(params)), dtype=float)
+
+    def points(self, directions, values, params):
+        flat = np.asarray(directions, dtype=float).reshape(-1, 3)
+        points = np.asarray(self._points(flat, params))
+        if points.shape != flat.shape or not np.all(np.isfinite(points)):
+            raise ValueError(f"{self.name} must return one finite point per direction.")
+        return points.reshape(np.shape(directions))
+
+    def point_tangents(self, directions, values, params):
+        shape = np.shape(directions)
+        flat = np.asarray(directions, dtype=float).reshape(-1, 3)
+        tangents = np.asarray(self._tangents(flat, params))
+        if not np.all(np.isfinite(tangents)):
+            raise ValueError(f"{self.name} has a non-finite parameter derivative.")
+        return tangents.reshape(*shape[:-1], self.parameter_count, 3)
+
+    def part_points(self, directions, params):
+        return {self.name: self.fn(directions, params)}
+
+
+class Sphere(Surface):
+    """Sphere of the given radius centred at the origin."""
+
+    def __init__(self, radius=1.0, *, name=None):
+        super().__init__(lambda d, p: p.radius * d, {"radius": radius}, degree=1, name=name)
+
+
+class Ellipsoid(Surface):
+    """Ellipsoid with semi-axes along x, y and z."""
+
+    def __init__(self, axes=(1.0, 1.0, 1.0), *, name=None):
+        super().__init__(lambda d, p: p.axes * d, {"axes": axes}, degree=2, name=name)
+
+
+def _rod_profile(u, m):
+    """sqrt(sum_{k<m} u**(2k)), so radius * profile * sin(polar) is the rod radius."""
+    total = jnp.ones_like(u)
+    power = jnp.ones_like(u)
+    for _ in range(1, m):
+        power = power * u * u
+        total = total + power
+    return jnp.sqrt(total)
+
+
+def _auto_m(length, radius):
+    return max(2, int(round(float(length) / (2 * float(radius)))))
+
+
+class Rod(Surface):
+    """Smooth rod along z with the given tip-to-tip length and radius.
+
+    The profile rho**2 / radius**2 + (2 z / length)**(2 m) = 1 is analytic,
+    unlike a capsule, so the solve converges spectrally. m sets how flat
+    the sides are. "auto" picks m near length / (2 radius) from the
+    defaults, which gives end caps about one radius long.
+    """
+
+    def __init__(self, length=4.0, radius=0.5, *, m="auto", name=None):
+        m = _auto_m(length, radius) if m == "auto" else int(m)
+        if m < 1:
+            raise ValueError("m must be a positive integer.")
+        self.m = m
+
+        def fn(d, p):
+            scale = p.radius * _rod_profile(d[:, 2], m)
+            return jnp.stack([scale * d[:, 0], scale * d[:, 1], p.length / 2 * d[:, 2]],
+                             axis=1)
+
+        super().__init__(fn, {"length": length, "radius": radius},
+                         degree=min(2 * m + 2, MAX_DEGREE_HINT), name=name)
+
+
+class Helix(Surface):
+    """Smooth helical tube with rounded ends, its axis along z.
+
+    The centerline is (helix_radius cos t, helix_radius sin t, pitch t / 2 pi)
+    for |t| <= pi turns. The tube has radius tube_radius and closes with
+    the same analytic end profile as Rod, so caps are about one tube radius
+    long. handedness is +1 (right) or -1 (left). The tube must not touch
+    itself: keep tube_radius below half the pitch and below the
+    centerline's radius of curvature.
+    """
+
+    def __init__(self, helix_radius=1.0, pitch=2.0, turns=2.0, tube_radius=0.2, *,
+                 handedness=1, m="auto", name=None):
+        if handedness not in (1, -1):
+            raise ValueError("handedness must be +1 or -1.")
+        arc = float(turns) * math.hypot(2 * math.pi * float(helix_radius), float(pitch))
+        m = _auto_m(arc, tube_radius) if m == "auto" else int(m)
+        self.m, self.handedness = m, handedness
+
+        def fn(d, p):
+            u = d[:, 2]
+            t = handedness * jnp.pi * p.turns * u
+            b = p.pitch / (2 * jnp.pi)
+            center = jnp.stack([p.helix_radius * jnp.cos(t), p.helix_radius * jnp.sin(t),
+                                handedness * b * t], axis=1)
+            speed = jnp.sqrt(p.helix_radius**2 + b**2)
+            tangent = jnp.stack([-p.helix_radius * jnp.sin(t), p.helix_radius * jnp.cos(t),
+                                 jnp.full_like(t, b * handedness)], axis=1) / speed
+            normal = jnp.stack([-jnp.cos(t), -jnp.sin(t), jnp.zeros_like(t)], axis=1)
+            binormal = jnp.cross(tangent, normal)
+            scale = (p.tube_radius * _rod_profile(u, m))[:, None]
+            return center + scale * (d[:, :1] * normal + d[:, 1:2] * binormal)
+
+        super().__init__(fn, {"helix_radius": helix_radius, "pitch": pitch, "turns": turns,
+                              "tube_radius": tube_radius},
+                         degree=min(2 * m + 2, MAX_DEGREE_HINT), name=name)
+
+
+class RadialHarmonic(Surface):
+    """Star-shaped surface (radius + sum_lm c_lm Y_lm(omega)) omega, 1 <= ell <= shape_L.
+
+    Unlike RadialHarmonicGeometry, the mean radius is a free parameter.
+    Coefficients are ordered as in shape_modes.
+    """
+
+    def __init__(self, shape_L=4, radius=1.0, coefficients=None, *, name=None):
+        self.shape_modes = [(l, m) for l in range(1, shape_L + 1) for m in range(-l, l + 1)]
+        if coefficients is None:
+            coefficients = np.zeros(len(self.shape_modes))
+        modes = self.shape_modes
+        super().__init__(
+            lambda d, p: (p.radius + harmonics(d, modes, xp=jnp) @ p.coefficients)[:, None] * d,
+            {"radius": radius, "coefficients": coefficients}, degree=shape_L, name=name)
+
+
+# ---------------------------------------------------------------- rigid aggregates
+
+
+def rotation(axis, angle):
+    """Rotation matrix about axis by angle (Rodrigues), differentiable in both."""
+    axis = jnp.asarray(axis, dtype=float)
+    axis = axis / jnp.linalg.norm(axis)
+    cross = jnp.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]],
+                       [-axis[1], axis[0], 0]])
+    return jnp.eye(3) + jnp.sin(angle) * cross + (1 - jnp.cos(angle)) * cross @ cross
+
+
+class Composite(Shape):
+    """Rigidly connected parts, placed by parameter-dependent rigid transforms.
+
+    parts maps names to Surface objects. params holds the composite's own
+    parameters, such as separations and angles. place(p) returns a dict
+    {part name: (rotation matrix, translation)}; parts it omits stay where
+    their own maps put them. p holds the composite parameters and each
+    part's parameters under its name (p.rod1.length).
+
+    Two rods joined at a hinge:
+
+        two_rods = Composite(
+            {"rod1": Rod(4, 0.3), "rod2": Rod(3, 0.3)},
+            params={"separation": [0.0, 0.0, 4.0], "angle": 0.5},
+            place=lambda p: {"rod2": (rotation([1, 0, 0], p.angle), p.separation)})
+    """
+
+    def __init__(self, parts, params=None, place=None, *, name=None):
+        if not parts:
+            raise ValueError("A composite needs at least one part.")
+        params = dict(params or {})
+        clash = set(parts) & set(params)
+        if clash:
+            raise ValueError(f"Names {sorted(clash)} are used for both parts and parameters.")
+        self.parts = dict(parts)
+        for key, part in self.parts.items():
+            if not isinstance(part, Surface):
+                raise TypeError(f"Part {key!r} must be a Surface, got {type(part).__name__}.")
+            params[key] = part.full()
+        self.place = place or (lambda p: {})
+        super().__init__(params, name)
+        # Parts keep their own fixed parameters.
+        self.fixed = frozenset(f"{key}.{path}" for key, part in self.parts.items()
+                               for path in part.fixed)
+        self._layout()
+        self.degree = max(part.degree for part in self.parts.values())
+
+    def placements(self, params=None):
+        """Return {part name: (rotation, translation)} for every part."""
+        params = self.full(params)
+        placed = self.place(params)
+        unknown = set(placed) - set(self.parts)
+        if unknown:
+            raise KeyError(f"place() returned unknown parts {sorted(unknown)}.")
+        out = {}
+        for key in self.parts:
+            matrix, shift = placed.get(key, (jnp.eye(3), jnp.zeros(3)))
+            out[key] = (jnp.asarray(matrix, dtype=float), jnp.asarray(shift, dtype=float))
+        return out
+
+    def part_points(self, directions, params):
+        out = {}
+        for key, (matrix, shift) in self.placements(params).items():
+            points = self.parts[key].fn(directions, params[key])
+            out[key] = points @ matrix.T + shift
+        return out

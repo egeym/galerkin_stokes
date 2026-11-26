@@ -11,6 +11,8 @@ Modules:
     optimize    optimize_shape, ResistanceProblem: fixed-volume optimization of
                 Kim-Karrila functionals (imports JAX; not loaded by this package)
     invariants  covariant objectives: contract, norm, trace, det, eigenvalues (JAX)
+    shapes      Sphere, Ellipsoid, Rod, Helix, RadialHarmonic, Surface, Composite
+                with named parameters, plot, mesh and STL export (JAX)
     gauge       rotations, parity and relabelings acting on shape parameters (JAX)
 """
 

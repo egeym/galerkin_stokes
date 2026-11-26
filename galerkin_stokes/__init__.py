@@ -8,6 +8,8 @@ Modules:
     kernels     optional Numba kernels
     memory      free-memory probing for automatic cache sizing
     jax_geometry  JaxGeometry (imports JAX; not loaded by this package)
+    optimize    optimize_shape, ResistanceProblem: fixed-volume optimization of
+                Kim-Karrila functionals (imports JAX; not loaded by this package)
 """
 
 from .affine import AffineConfiguration, affine_modes, kim_karrila_tensors

@@ -1,0 +1,409 @@
+"""Shape optimization of functionals of the resistance tensor.
+
+Objectives and constraints are plain JAX functions whose argument names
+choose what they receive, in Kim-Karrila notation:
+
+    def objective(A, C, G):
+        return jnp.sum(G**2) / (jnp.trace(A) * jnp.trace(C))
+
+Each solve supplies the resistance R and its exact shape Jacobian dR/dp.
+JAX differentiates the functional with respect to R and the volume
+moments, and the chain rule through dR/dp gives the shape gradient, so no
+functional needs a hand derivative.
+
+Volume is held fixed exactly by rescaling. Every trial shape is scaled
+about the origin by s = (volume / V(p))**(1/3), and its resistance follows
+from the Stokes scaling law, so no extra solve or constraint is needed.
+This also works for RadialHarmonicGeometry, whose mean radius is fixed.
+Origin-dependent blocks (B, G, H and their tilde partners) are by default
+taken about the volume centroid, so a functional cannot change them by
+moving the body.
+
+Importing this module imports JAX and enables 64-bit floats, as
+jax_geometry does. The rest of galerkin_stokes never imports JAX.
+"""
+
+import inspect
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from numpy.polynomial.legendre import leggauss
+from scipy.optimize import minimize
+
+from .affine import affine_modes
+from .geometry import RadialHarmonicGeometry
+from .harmonics import harmonics
+from .jax_geometry import JaxGeometry
+
+jax.config.update("jax_enable_x64", True)
+
+TENSOR_NAMES = ("A", "B", "B_tilde", "C", "G", "G_tilde", "H", "H_tilde", "M")
+QUANTITY_NAMES = TENSOR_NAMES + ("R", "volume", "centroid", "second_moment", "params")
+
+_TRANSLATIONS, _GRADIENTS = affine_modes()
+_STRAINS = _GRADIENTS[6:]
+# A translation coefficient carries one power of length, a gradient two.
+_LENGTH_POWERS = np.r_[np.ones(3), 2 * np.ones(8)]
+
+
+def kim_karrila_tensors_jax(resistance, viscosity=1):
+    """JAX version of affine.kim_karrila_tensors, differentiable in resistance."""
+    blocks = resistance / viscosity
+    return {
+        "A": blocks[:3, :3],
+        "B": blocks[3:6, :3],
+        "B_tilde": blocks[:3, 3:6],
+        "C": blocks[3:6, 3:6],
+        "G": jnp.einsum("aij,ak->ijk", _STRAINS, blocks[6:, :3]),
+        "G_tilde": jnp.einsum("ka,aij->kij", blocks[:3, 6:], _STRAINS),
+        "H": jnp.einsum("aij,ak->ijk", _STRAINS, blocks[6:, 3:6]),
+        "H_tilde": jnp.einsum("ka,aij->kij", blocks[3:6, 6:], _STRAINS),
+        "M": jnp.einsum("aij,ab,bkl->ijkl", _STRAINS, blocks[6:, 6:], _STRAINS),
+    }
+
+
+def shift_origin(resistance, origin):
+    """Return the resistance about a new affine origin.
+
+    Mode j about origin c is mode j about zero plus the translation
+    -G_j c, so the new resistance is T.T R T. Works on NumPy or JAX arrays.
+    """
+    xp = jnp if isinstance(resistance, jax.Array) or isinstance(origin, jax.Array) else np
+    shift = -xp.einsum("jab,b->aj", _GRADIENTS, origin)
+    transform = xp.eye(11) + xp.concatenate([shift, xp.zeros((8, 11))], axis=0)
+    return transform.T @ resistance @ transform
+
+
+def scale_resistance(resistance, scale):
+    """Return the resistance after scaling the body about the origin by scale.
+
+    Entry (i, j) scales as scale**(k_i + k_j - 1), with k = 1 for
+    translations and k = 2 for rotations and strains.
+    """
+    factors = scale ** _LENGTH_POWERS
+    return factors[:, None] * resistance * factors[None, :] / scale
+
+
+class VolumeMoments:
+    """Differentiable volume moments of a geometry's surface.
+
+    Returns V, the first moment integral x dV and the second moment
+    integral x x^T dV about the coordinate origin, with their parameter
+    Jacobians. All three follow from the divergence theorem as surface
+    integrals of x (x . n) dS with weights 1/3, 1/4 and 1/5.
+
+    RadialHarmonicGeometry uses x . n dS = r**3 dOmega exactly. JaxGeometry
+    differentiates its map along the sphere coordinates with JAX. order is
+    the Gauss-Legendre order in cos(polar); azimuth uses twice as many
+    points.
+    """
+
+    def __init__(self, geometry, order=None):
+        if isinstance(geometry, RadialHarmonicGeometry):
+            order = order or max(16, (5 * geometry.degree + 2) // 2 + 2)
+            directions, weights = _sphere_coordinates(order)[:2]
+            values = harmonics(directions, geometry.shape_modes)
+            radius = geometry.radius
+
+            def form(params):
+                r = radius + values @ params
+                return r[:, None] * directions, weights * r**3
+        elif isinstance(geometry, JaxGeometry):
+            order = order or max(24, 2 * geometry.degree + 8)
+            directions, weights, d_u, d_phi = _sphere_coordinates(order)
+            fn = geometry.fn
+
+            def form(params):
+                surface = lambda d: fn(d, params)
+                points, x_u = jax.jvp(surface, (directions,), (d_u,))
+                x_phi = jax.jvp(surface, (directions,), (d_phi,))[1]
+                # d_phi x d_u is the outward normal of the unit sphere.
+                normal = jnp.cross(x_phi, x_u)
+                return points, weights * jnp.sum(points * normal, axis=1)
+        else:
+            raise TypeError("Volume moments need a RadialHarmonicGeometry or a JaxGeometry.")
+        self.order = order
+
+        def moments(params):
+            points, flux = form(params)
+            return (jnp.sum(flux) / 3,
+                    points.T @ flux / 4,
+                    jnp.einsum("n,na,nb->ab", flux, points, points) / 5)
+
+        self._moments = jax.jit(moments)
+        self._jacobian = jax.jit(jax.jacfwd(moments))
+
+    def __call__(self, params, jacobian=False):
+        params = jnp.asarray(params, dtype=float)
+        values = tuple(np.asarray(v) for v in self._moments(params))
+        if not jacobian:
+            return values
+        return values, tuple(np.asarray(v) for v in self._jacobian(params))
+
+
+def _sphere_coordinates(order):
+    """Product rule nodes in (u = cos polar, azimuth) and coordinate tangents."""
+    u, weight = leggauss(order)
+    phi = np.pi * np.arange(2 * order) / order
+    u, phi = np.repeat(u, 2 * order), np.tile(phi, order)
+    rho = np.sqrt(1 - u**2)
+    directions = np.stack([rho * np.cos(phi), rho * np.sin(phi), u], axis=1)
+    d_u = np.stack([-u / rho * np.cos(phi), -u / rho * np.sin(phi), np.ones_like(u)], axis=1)
+    d_phi = np.stack([-rho * np.sin(phi), rho * np.cos(phi), np.zeros_like(u)], axis=1)
+    weights = np.repeat(weight * np.pi / order, 2 * order)
+    return directions, weights, d_u, d_phi
+
+
+class ResistanceFunctional:
+    """A scalar function of named resistance and volume quantities.
+
+    fn takes any of the keyword arguments below, chosen by its parameter
+    names, and returns a scalar built from JAX operations:
+
+    A, B, B_tilde, C, G, G_tilde, H, H_tilde, M
+        Kim-Karrila tensors divided by viscosity, as kim_karrila_tensors
+        returns them, for the volume-normalized shape about the origin.
+    R          the 11x11 work matrix divided by viscosity, same convention.
+    volume     the fixed volume (the scaled shape's volume).
+    centroid   the scaled shape's volume centroid in solver coordinates.
+    second_moment  integral (x - o)(x - o)^T dV about the tensor origin o.
+    params     the raw shape parameters, for example for a regularizer.
+    """
+
+    def __init__(self, fn):
+        if not callable(fn):
+            raise TypeError("A functional must be callable.")
+        names = list(inspect.signature(fn).parameters)
+        unknown = [name for name in names if name not in QUANTITY_NAMES]
+        if unknown:
+            raise ValueError(f"Unknown quantities {unknown}. Use names from {QUANTITY_NAMES}.")
+        self.fn = fn
+        self.names = names
+
+    def __call__(self, quantities):
+        return self.fn(**{name: quantities[name] for name in self.names})
+
+
+class ResistanceProblem:
+    """Value and exact shape gradient of resistance functionals.
+
+    solver is a StokesObject whose geometry supports the shape Jacobian
+    and VolumeMoments. objective and each constraint are functions as
+    described in ResistanceFunctional.
+
+    volume sets the fixed volume; None uses the volume of the first shape
+    evaluated, usually the initial guess. Pass volume=False to optimize the
+    raw shape without rescaling. origin is "centroid" or "solver" (the
+    coordinate origin of the geometry), or a fixed three-vector.
+    """
+
+    def __init__(self, solver, objective, *, constraints=(), volume=None,
+                 origin="centroid", moment_order=None):
+        if not solver.geometry.supports_jacobian:
+            raise ValueError("The geometry must provide a shape Jacobian.")
+        if isinstance(origin, str) and origin not in ("centroid", "solver"):
+            raise ValueError('origin must be "centroid", "solver" or a three-vector.')
+        self.solver = solver
+        self.functionals = [ResistanceFunctional(objective)] + [
+            ResistanceFunctional(c) for c in constraints]
+        self.volume = volume
+        self.origin = origin if isinstance(origin, str) else np.asarray(origin, dtype=float)
+        self.moments = VolumeMoments(solver.geometry, moment_order)
+        self.viscosity = solver.viscosity
+        self.solves = 0
+        self._cache = None
+
+        def values(resistance, moment, params):
+            quantities = self._quantities(resistance, moment, params)
+            return jnp.stack([jnp.asarray(f(quantities), dtype=float).reshape(())
+                              for f in self.functionals])
+
+        self._values = jax.jit(values)
+        self._gradients = jax.jit(jax.jacrev(values, argnums=(0, 1, 2)))
+
+    def _quantities(self, resistance, moment, params):
+        volume, first, second = moment
+        centroid = first / volume
+        if isinstance(self.origin, str):
+            origin = centroid if self.origin == "centroid" else jnp.zeros(3)
+        else:
+            origin = jnp.asarray(self.origin)
+        resistance = shift_origin(resistance, origin)
+        second = second - jnp.outer(first, origin) - jnp.outer(origin, first) \
+            + volume * jnp.outer(origin, origin)
+        if self.volume is not False:
+            # The origin moves with the body, which keeps a solver origin fixed.
+            scale = (self._target_volume / volume) ** (1 / 3)
+            resistance = scale_resistance(resistance, scale)
+            volume, centroid, second = volume * scale**3, centroid * scale, second * scale**5
+        quantities = kim_karrila_tensors_jax(resistance, self.viscosity)
+        quantities.update(R=resistance / self.viscosity, volume=volume, centroid=centroid,
+                          second_moment=second, params=params)
+        return quantities
+
+    def _evaluate(self, params):
+        params = np.asarray(params, dtype=float)
+        if self._cache is not None and np.array_equal(self._cache[0], params):
+            return self._cache[1]
+        resistance, jacobian = self.solver.solve(params, jacobian=True)
+        self.solves += 1
+        moment, moment_jacobian = self.moments(params, jacobian=True)
+        if self.volume is None:
+            self.volume = float(moment[0])
+        if self.volume is not False:
+            self._target_volume = self.volume
+        values = np.asarray(self._values(resistance, moment, params))
+        d_resistance, d_moment, d_params = (
+            jax.tree_util.tree_map(np.asarray, g)
+            for g in self._gradients(resistance, moment, params))
+        gradients = np.einsum("fij,ijh->fh", d_resistance, jacobian) + d_params
+        for d_value, d_shape in zip(d_moment, moment_jacobian):
+            gradients += np.tensordot(d_value, d_shape, axes=d_shape.ndim - 1)
+        result = (values, gradients, resistance)
+        self._cache = (params.copy(), result)
+        return result
+
+    def value(self, params, index=0):
+        """Return functional index (0 is the objective) at params."""
+        return float(self._evaluate(params)[0][index])
+
+    def gradient(self, params, index=0):
+        """Return the exact shape gradient of functional index at params."""
+        return self._evaluate(params)[1][index].copy()
+
+    def scale(self, params):
+        """The factor that normalizes the shape at params to the fixed volume."""
+        if self.volume is False:
+            return 1.0
+        self._evaluate(params)
+        return float((self.volume / self.moments(params)[0]) ** (1 / 3))
+
+    def quantities(self, params):
+        """Return all named quantities at params as NumPy arrays."""
+        resistance = self._evaluate(params)[2]
+        moment = self.moments(params)
+        quantities = self._quantities(resistance, moment, jnp.asarray(params, dtype=float))
+        return {name: np.asarray(value) for name, value in quantities.items()}
+
+    def check_gradient(self, params, index=0, step=1e-6, directions=None, seed=0):
+        """Compare the gradient with centered differences along directions.
+
+        Returns (analytic, finite_difference) directional derivatives.
+        Random unit directions are used when none are given.
+        """
+        params = np.asarray(params, dtype=float)
+        if directions is None:
+            directions = np.random.default_rng(seed).standard_normal((3, len(params)))
+        directions = np.atleast_2d(directions)
+        directions = directions / np.linalg.norm(directions, axis=1)[:, None]
+        gradient = self.gradient(params, index)
+        analytic = directions @ gradient
+        difference = np.array([
+            (self.value(params + step * d, index) - self.value(params - step * d, index))
+            / (2 * step) for d in directions])
+        return analytic, difference
+
+
+class ShapeOptimizationResult:
+    """Optimized parameters, the volume scale and the final quantities."""
+
+    def __init__(self, problem, scipy_result, history):
+        self.scipy_result = scipy_result
+        self.params = np.asarray(scipy_result.x)
+        self.success = bool(scipy_result.success)
+        self.message = scipy_result.message
+        self.objective = problem.value(self.params)
+        self.constraints = [problem.value(self.params, i)
+                            for i in range(1, len(problem.functionals))]
+        self.scale = problem.scale(self.params)
+        self.volume = problem.volume
+        self.quantities = problem.quantities(self.params)
+        self.history = history
+        self.solves = problem.solves
+
+    def scaled_radial(self, geometry):
+        """Return (radius, params) for the volume-normalized radial shape."""
+        return self.scale * geometry.radius, self.scale * self.params
+
+    def __repr__(self):
+        return (f"ShapeOptimizationResult(success={self.success}, objective={self.objective:.6g}, "
+                f"scale={self.scale:.6g}, solves={self.solves}, message={self.message!r})")
+
+
+def optimize_shape(solver, objective, params0=None, *, maximize=False, constraints=(),
+                   volume=None, origin="centroid", bounds=None, method=None,
+                   options=None, moment_order=None, callback=None, normalize=True,
+                   min_radius="auto"):
+    """Minimize (or maximize) a resistance functional over shape parameters.
+
+    objective and constraints are functions of Kim-Karrila quantities; see
+    ResistanceFunctional. Each constraint is a pair (fn, kind) with kind
+    "eq" (fn = 0) or "ineq" (fn >= 0). volume and origin are as in
+    ResistanceProblem. bounds is a sequence of (low, high) per parameter
+    or one pair for all. method defaults to L-BFGS-B without constraints
+    and SLSQP with them; any gradient-based scipy.optimize.minimize method
+    that accepts these arguments works. normalize divides the objective
+    by its magnitude at params0 inside the optimizer, since SLSQP and
+    L-BFGS-B use absolute tolerances; reported values are unscaled.
+
+    For RadialHarmonicGeometry, min_radius adds the linear constraint
+    radius + sum r_lm Y_lm >= min_radius on a dense set of directions,
+    which keeps trial shapes valid. "auto" uses 0.2 * geometry.radius and
+    None disables it. The constraint selects SLSQP by default.
+    Returns ShapeOptimizationResult.
+    """
+    geometry = solver.geometry
+    params0 = np.asarray(geometry.parameters(params0), dtype=float).copy()
+    functions, kinds = [], []
+    for item in constraints:
+        fn, kind = item
+        if kind not in ("eq", "ineq"):
+            raise ValueError('Constraint kinds are "eq" or "ineq".')
+        functions.append(fn)
+        kinds.append(kind)
+    problem = ResistanceProblem(solver, objective, constraints=functions, volume=volume,
+                                origin=origin, moment_order=moment_order)
+    if bounds is not None and np.ndim(bounds) == 1:
+        bounds = [tuple(bounds)] * len(params0)
+    scipy_constraints = []
+    if isinstance(geometry, RadialHarmonicGeometry) and min_radius is not None:
+        if isinstance(min_radius, str):
+            if min_radius != "auto":
+                raise ValueError('min_radius must be "auto", None or a length.')
+            min_radius = 0.2 * geometry.radius
+        directions = np.vstack([solver.targets, _sphere_coordinates(
+            max(24, 2 * geometry.degree + 8))[0]])
+        values = harmonics(directions, geometry.shape_modes)
+        scipy_constraints.append({
+            "type": "ineq",
+            "fun": lambda p: geometry.radius - min_radius + values @ p,
+            "jac": lambda p: values})
+    if method is None:
+        method = "SLSQP" if constraints or scipy_constraints else "L-BFGS-B"
+    scipy_constraints += [
+        {"type": kind,
+         "fun": lambda p, i=i: problem.value(p, i),
+         "jac": lambda p, i=i: problem.gradient(p, i)}
+        for i, kind in enumerate(kinds, start=1)]
+    history = []
+
+    def fun(p):
+        return sign * problem.value(p), sign * problem.gradient(p)
+
+    def record(p, *args):
+        history.append(problem.value(p))
+        if callback is not None:
+            callback(p)
+
+    # The first evaluation also fixes the default volume from the initial shape.
+    initial = problem.value(params0)
+    sign = -1.0 if maximize else 1.0
+    if normalize and initial != 0 and np.isfinite(initial):
+        sign /= abs(initial)
+    record(params0)
+    kwargs = {"bounds": bounds, "options": options or {}, "callback": record}
+    if scipy_constraints:
+        kwargs["constraints"] = scipy_constraints
+    result = minimize(fun, params0, jac=True, method=method, **kwargs)
+    return ShapeOptimizationResult(problem, result, history)

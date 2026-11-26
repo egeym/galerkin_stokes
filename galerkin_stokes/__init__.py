@@ -10,6 +10,8 @@ Modules:
     jax_geometry  JaxGeometry (imports JAX; not loaded by this package)
     optimize    optimize_shape, ResistanceProblem: fixed-volume optimization of
                 Kim-Karrila functionals (imports JAX; not loaded by this package)
+    invariants  covariant objectives: contract, norm, trace, det, eigenvalues (JAX)
+    gauge       rotations, parity and relabelings acting on shape parameters (JAX)
 """
 
 from .affine import AffineConfiguration, affine_modes, kim_karrila_tensors

@@ -24,6 +24,7 @@ jax_geometry does. The rest of galerkin_stokes never imports JAX.
 """
 
 import inspect
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -32,14 +33,18 @@ from numpy.polynomial.legendre import leggauss
 from scipy.optimize import minimize
 
 from .affine import affine_modes
+from .gauge import radial_parity, relabeling_directions, rotate_radial, rotation_generators
 from .geometry import RadialHarmonicGeometry
 from .harmonics import harmonics
+from .invariants import affine_rotation, wrap
 from .jax_geometry import JaxGeometry
 
 jax.config.update("jax_enable_x64", True)
 
 TENSOR_NAMES = ("A", "B", "B_tilde", "C", "G", "G_tilde", "H", "H_tilde", "M")
-QUANTITY_NAMES = TENSOR_NAMES + ("R", "volume", "centroid", "second_moment", "params")
+FORCE_FREE_NAMES = ("shape_metric", "connection_U", "connection_Omega")
+QUANTITY_NAMES = TENSOR_NAMES + FORCE_FREE_NAMES + (
+    "R", "volume", "centroid", "second_moment", "params")
 
 _TRANSLATIONS, _GRADIENTS = affine_modes()
 _STRAINS = _GRADIENTS[6:]
@@ -60,6 +65,38 @@ def kim_karrila_tensors_jax(resistance, viscosity=1):
         "H": jnp.einsum("aij,ak->ijk", _STRAINS, blocks[6:, 3:6]),
         "H_tilde": jnp.einsum("ka,aij->kij", blocks[3:6, 6:], _STRAINS),
         "M": jnp.einsum("aij,ab,bkl->ijkl", _STRAINS, blocks[6:, 6:], _STRAINS),
+    }
+
+
+def force_free_tensors(resistance, viscosity=1):
+    """Connection and force-free shape metric of the strain modes.
+
+    Split R into rigid (r: three translations, three rotations) and strain
+    (s: five modes) blocks. With the slip convention of the solver, a body
+    whose surface deforms with velocity gradient E_dot (surface velocity
+    E_dot x about the tensor origin) is force and torque free when it also
+    moves rigidly with
+
+        U_k = -connection_U[k, i, j] E_dot[i, j]
+        Omega_k = -connection_Omega[k, i, j] E_dot[i, j],
+
+    where connection = R_rr^-1 R_rs, lifted to Cartesian strain indices.
+    A rigid particle in an ambient strain u = E_inf x has the opposite
+    slip, so it moves with U = +connection_U : E_inf (and likewise Omega).
+    shape_metric = R_ss - R_sr R_rr^-1 R_rs, divided by viscosity and
+    lifted like M, is the dissipation E_dot : shape_metric : E_dot of the
+    force-free deformation. Both transform covariantly under rigid
+    motions of the body. Works on NumPy or JAX arrays.
+    """
+    xp = jnp if isinstance(resistance, jax.Array) else np
+    rigid, coupling = resistance[:6, :6], resistance[:6, 6:]
+    connection = xp.linalg.solve(rigid, coupling)
+    schur = (resistance[6:, 6:] - coupling.T @ connection) / viscosity
+    lifted = xp.einsum("ka,aij->kij", connection, _STRAINS)
+    return {
+        "shape_metric": xp.einsum("aij,ab,bkl->ijkl", _STRAINS, schur, _STRAINS),
+        "connection_U": lifted[:3],
+        "connection_Omega": lifted[3:],
     }
 
 
@@ -164,11 +201,17 @@ class ResistanceFunctional:
     A, B, B_tilde, C, G, G_tilde, H, H_tilde, M
         Kim-Karrila tensors divided by viscosity, as kim_karrila_tensors
         returns them, for the volume-normalized shape about the origin.
+    shape_metric, connection_U, connection_Omega
+               force-free strain quantities; see force_free_tensors.
     R          the 11x11 work matrix divided by viscosity, same convention.
     volume     the fixed volume (the scaled shape's volume).
     centroid   the scaled shape's volume centroid in solver coordinates.
     second_moment  integral (x - o)(x - o)^T dV about the tensor origin o.
     params     the raw shape parameters, for example for a regularizer.
+
+    A function marked with invariants.covariant receives Covariant
+    wrappers instead, and can use only volume and the covariant tensors.
+    It is then rotation invariant by construction.
     """
 
     def __init__(self, fn):
@@ -180,8 +223,13 @@ class ResistanceFunctional:
             raise ValueError(f"Unknown quantities {unknown}. Use names from {QUANTITY_NAMES}.")
         self.fn = fn
         self.names = names
+        self.covariant = bool(getattr(fn, "covariant", False))
+        if self.covariant:
+            wrap({name: jnp.zeros(()) for name in names}, names)  # rejects R, params, ...
 
     def __call__(self, quantities):
+        if self.covariant:
+            return self.fn(**wrap(quantities, self.names))
         return self.fn(**{name: quantities[name] for name in self.names})
 
 
@@ -238,6 +286,7 @@ class ResistanceProblem:
             resistance = scale_resistance(resistance, scale)
             volume, centroid, second = volume * scale**3, centroid * scale, second * scale**5
         quantities = kim_karrila_tensors_jax(resistance, self.viscosity)
+        quantities.update(force_free_tensors(resistance, self.viscosity))
         quantities.update(R=resistance / self.viscosity, volume=volume, centroid=centroid,
                           second_moment=second, params=params)
         return quantities
@@ -286,6 +335,59 @@ class ResistanceProblem:
         quantities = self._quantities(resistance, moment, jnp.asarray(params, dtype=float))
         return {name: np.asarray(value) for name, value in quantities.items()}
 
+    def symmetry(self, params, *, samples=3, seed=0, tolerance=1e-9):
+        """Check each functional under rigid motions of the body, numerically.
+
+        R, the volume moments and, for radial geometries, the parameters
+        are transformed exactly as a rotated, mirrored or translated body
+        would transform them, and every functional is re-evaluated.
+        Returns one dict per functional with booleans "rotation" and
+        "translation" and "mirror" set to "even", "odd" or "neither".
+        Rotation is None when a functional uses params on a geometry
+        whose parameters have no known rotation action.
+        """
+        params = np.asarray(params, dtype=float)
+        resistance = self._evaluate(params)[2]
+        moment = self.moments(params)
+        base = np.asarray(self._values(resistance, moment, params))
+        radial = isinstance(self.solver.geometry, RadialHarmonicGeometry)
+        rng = np.random.default_rng(seed)
+
+        def moved(matrix=np.eye(3), shift=np.zeros(3)):
+            volume, first, second = moment
+            transform = affine_rotation(matrix)
+            r = transform @ resistance @ transform.T
+            first, second = matrix @ first, matrix @ second @ matrix.T
+            p = params
+            if radial and not np.allclose(matrix, np.eye(3)):
+                p = (radial_parity(self.solver.geometry) * params
+                     if np.allclose(matrix, -np.eye(3))
+                     else rotate_radial(self.solver.geometry, params, matrix))
+            r = shift_origin(r, -shift)
+            second = (second + np.outer(first, shift) + np.outer(shift, first)
+                      + volume * np.outer(shift, shift))
+            first = first + volume * shift
+            return np.asarray(self._values(r, (volume, first, second), p))
+
+        def same(values):
+            return np.abs(values - base) <= tolerance * np.maximum(1, np.abs(base))
+
+        rotations = [_random_rotation(rng) for _ in range(samples)]
+        rotation = np.all([same(moved(q)) for q in rotations], axis=0)
+        shift = 0.1 * np.cbrt(moment[0]) * rng.standard_normal((samples, 3))
+        translation = np.all([same(moved(shift=c)) for c in shift], axis=0)
+        inverted = moved(-np.eye(3))
+        report = []
+        for i, functional in enumerate(self.functionals):
+            unknown = "params" in functional.names and not radial
+            mirror = ("even" if same(inverted)[i]
+                      else "odd" if abs(inverted[i] + base[i]) <= tolerance * max(1, abs(base[i]))
+                      else "neither")
+            report.append({"rotation": None if unknown else bool(rotation[i]),
+                           "translation": bool(translation[i]), "mirror": mirror,
+                           "covariant": functional.covariant})
+        return report
+
     def check_gradient(self, params, index=0, step=1e-6, directions=None, seed=0):
         """Compare the gradient with centered differences along directions.
 
@@ -305,10 +407,31 @@ class ResistanceProblem:
         return analytic, difference
 
 
+def _random_rotation(rng):
+    q, r = np.linalg.qr(rng.standard_normal((3, 3)))
+    q = q * np.sign(np.diag(r))
+    return q if np.linalg.det(q) > 0 else -q
+
+
+def principal_rotation(second_moment):
+    """Proper rotation taking the principal axes of a second moment to x, y, z.
+
+    Axes are sorted by decreasing moment. Each axis sign makes its largest
+    component positive, and the last axis is flipped if needed for det +1.
+    The axes are not unique where moments are equal.
+    """
+    values, vectors = np.linalg.eigh(np.asarray(second_moment))
+    vectors = vectors[:, ::-1]
+    vectors *= np.sign(vectors[np.abs(vectors).argmax(axis=0), range(3)])
+    if np.linalg.det(vectors) < 0:
+        vectors[:, 2] *= -1
+    return vectors.T
+
+
 class ShapeOptimizationResult:
     """Optimized parameters, the volume scale and the final quantities."""
 
-    def __init__(self, problem, scipy_result, history):
+    def __init__(self, problem, scipy_result, history, symmetry=None):
         self.scipy_result = scipy_result
         self.params = np.asarray(scipy_result.x)
         self.success = bool(scipy_result.success)
@@ -321,6 +444,14 @@ class ShapeOptimizationResult:
         self.quantities = problem.quantities(self.params)
         self.history = history
         self.solves = problem.solves
+        self.symmetry = symmetry
+        self.canonical_params = None
+        geometry = problem.solver.geometry
+        if isinstance(geometry, RadialHarmonicGeometry):
+            # Rotate the optimum into its principal axes so optima compare.
+            self.canonical_rotation = principal_rotation(self.quantities["second_moment"])
+            self.canonical_params = rotate_radial(geometry, self.params,
+                                                  self.canonical_rotation)
 
     def scaled_radial(self, geometry):
         """Return (radius, params) for the volume-normalized radial shape."""
@@ -334,7 +465,7 @@ class ShapeOptimizationResult:
 def optimize_shape(solver, objective, params0=None, *, maximize=False, constraints=(),
                    volume=None, origin="centroid", bounds=None, method=None,
                    options=None, moment_order=None, callback=None, normalize=True,
-                   min_radius="auto"):
+                   min_radius="auto", center="auto", rotation_slice="auto"):
     """Minimize (or maximize) a resistance functional over shape parameters.
 
     objective and constraints are functions of Kim-Karrila quantities; see
@@ -351,6 +482,17 @@ def optimize_shape(solver, objective, params0=None, *, maximize=False, constrain
     radius + sum r_lm Y_lm >= min_radius on a dense set of directions,
     which keeps trial shapes valid. "auto" uses 0.2 * geometry.radius and
     None disables it. The constraint selects SLSQP by default.
+
+    Gauge handling. center adds the equality constraint centroid = 0, so
+    radial rays stay centred on the body; "auto" enables it for radial
+    geometries. rotation_slice quotients out rotations, which leave every
+    rotation-invariant functional unchanged: the linear constraints
+    (G_k p0) . p = 0 pick, on each rotation orbit, the representative
+    closest to the starting shape p0. Every orbit meets this slice. "auto"
+    enables it for radial geometries when ResistanceProblem.symmetry()
+    finds every functional rotation invariant. Generators that vanish at
+    p0, for example on a sphere, are skipped. For JaxGeometry, parameter
+    directions that only relabel the surface raise a warning.
     Returns ShapeOptimizationResult.
     """
     geometry = solver.geometry
@@ -379,6 +521,33 @@ def optimize_shape(solver, objective, params0=None, *, maximize=False, constrain
             "type": "ineq",
             "fun": lambda p: geometry.radius - min_radius + values @ p,
             "jac": lambda p: values})
+    symmetry = problem.symmetry(params0)
+    radial = isinstance(geometry, RadialHarmonicGeometry)
+    if center == "auto":
+        center = radial
+    if center:
+        scipy_constraints.append({
+            "type": "eq",
+            "fun": lambda p: problem.moments(p)[1] / problem.moments(p)[0],
+            "jac": lambda p: _centroid_jacobian(problem.moments, p)})
+    if rotation_slice == "auto":
+        rotation_slice = radial and all(item["rotation"] for item in symmetry)
+    if rotation_slice:
+        if not radial:
+            raise ValueError("rotation_slice needs a RadialHarmonicGeometry.")
+        tangents = np.einsum("kpq,q->kp", rotation_generators(geometry), params0)
+        u, singular, _ = np.linalg.svd(tangents.T, full_matrices=False)
+        rows = u[:, singular > 1e-8 * max(1.0, np.linalg.norm(params0))].T
+        if len(rows):
+            scipy_constraints.append({"type": "eq", "fun": lambda p: rows @ (p - params0),
+                                      "jac": lambda p: rows})
+    if isinstance(geometry, JaxGeometry):
+        flagged = relabeling_directions(geometry, params0)[2]
+        if len(flagged):
+            warnings.warn(f"{len(flagged)} parameter direction(s) mostly slide points along "
+                          "the surface. They are flat in the continuum, so the optimizer may "
+                          "exploit quadrature error along them. See relabeling_directions().",
+                          stacklevel=2)
     if method is None:
         method = "SLSQP" if constraints or scipy_constraints else "L-BFGS-B"
     scipy_constraints += [
@@ -406,4 +575,9 @@ def optimize_shape(solver, objective, params0=None, *, maximize=False, constrain
     if scipy_constraints:
         kwargs["constraints"] = scipy_constraints
     result = minimize(fun, params0, jac=True, method=method, **kwargs)
-    return ShapeOptimizationResult(problem, result, history)
+    return ShapeOptimizationResult(problem, result, history, symmetry)
+
+
+def _centroid_jacobian(moments, params):
+    (volume, first, _), (d_volume, d_first, _) = moments(params, jacobian=True)
+    return d_first / volume - np.outer(first, d_volume) / volume**2

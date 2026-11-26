@@ -142,3 +142,124 @@ def test_unknown_quantity_names_are_rejected():
     solver, _ = _radial()
     with pytest.raises(ValueError, match="Unknown quantities"):
         ResistanceProblem(solver, lambda A, D: A[0, 0])
+
+
+# Gauge: covariant objectives, symmetry checks, and the parameter actions.
+
+from scipy.linalg import expm  # noqa: E402
+from scipy.spatial.transform import Rotation  # noqa: E402
+
+from galerkin_stokes.gauge import (  # noqa: E402
+    radial_parity, relabeling_directions, rotate_radial, rotation_generators)
+from galerkin_stokes.invariants import (  # noqa: E402
+    EPS, affine_rotation, contract, covariant, det, eigenvalues, norm, trace)
+from galerkin_stokes import affine_modes  # noqa: E402
+from galerkin_stokes.optimize import force_free_tensors  # noqa: E402
+
+ROTATION = Rotation.from_rotvec([0.4, -0.7, 0.3]).as_matrix()
+
+
+@pytest.mark.parametrize("matrix", [ROTATION, np.diag([1.0, 1.0, -1.0])])
+def test_affine_rotation_matches_moved_body(matrix):
+    body = StokesObject(geometry=JaxGeometry(lambda d, a: d * a, AXES), response_L=4,
+                        use_numba=False).solve()
+    moved = StokesObject(geometry=JaxGeometry(lambda d, a: (d * a) @ matrix.T, AXES),
+                         response_L=4, use_numba=False).solve()
+    transform = affine_rotation(matrix)
+    assert np.allclose(moved, transform @ body @ transform.T, atol=1e-12 * np.abs(body).max())
+
+
+def test_radial_rotation_generators_are_exact():
+    solver, params = _radial()
+    geometry = solver.geometry
+    generators = rotation_generators(geometry)
+    assert np.allclose(generators, -generators.transpose(0, 2, 1), atol=1e-13)
+    rotation = Rotation.from_rotvec(0.3 * np.eye(3)[1]).as_matrix()
+    assert np.allclose(expm(0.3 * generators[1]) @ params,
+                       rotate_radial(geometry, params, rotation), atol=1e-13)
+    transform = affine_rotation(ROTATION)
+    expected = transform @ solver.solve(params) @ transform.T
+    assert np.allclose(solver.solve(rotate_radial(geometry, params, ROTATION)), expected,
+                       atol=1e-7 * np.abs(expected).max())
+    inverted = affine_rotation(-np.eye(3))
+    assert np.allclose(solver.solve(radial_parity(geometry) * params),
+                       inverted @ solver.solve(params) @ inverted.T, atol=1e-10)
+
+
+def test_covariant_objectives_are_invariant_with_parity():
+    solver, params = _radial()
+    functionals = [
+        covariant(lambda A, B, C: (contract("ij,ij", B, B) - contract("ij,ji", B, B))
+                  / (trace(A) * trace(C))),
+        covariant(lambda B, G: contract("ii", B) + contract("ijk,ijk", EPS, G)),
+        covariant(lambda G, M: norm(G) + norm(M)),
+        covariant(lambda C, shape_metric: det(C) + jnp.max(eigenvalues(C))
+                  + norm(shape_metric)),
+        covariant(lambda connection_U, connection_Omega: norm(connection_U)
+                  + norm(connection_Omega)),
+        lambda B: jnp.sqrt(jnp.sum(B ** 2)),
+        lambda C: jnp.max(jnp.diag(C)),
+    ]
+    problem = ResistanceProblem(solver, functionals[0], constraints=functionals[1:],
+                                volume=4 * np.pi / 3)
+    report = problem.symmetry(params)
+    assert [item["rotation"] for item in report] == [True] * 6 + [False]
+    assert all(item["translation"] for item in report)
+    assert [item["mirror"] for item in report] == ["even", "odd"] + ["even"] * 5
+    for index in range(len(functionals)):
+        analytic, difference = problem.check_gradient(params, index, step=1e-5)
+        assert np.allclose(analytic, difference, rtol=1e-6,
+                           atol=1e-6 * np.abs(difference).max()), index
+
+
+def test_covariant_objectives_reject_frames_and_free_indices():
+    solver, params = _radial()
+    with pytest.raises(TypeError, match="pick a frame"):
+        ResistanceProblem(solver, covariant(lambda A: A[0, 0])).value(params)
+    with pytest.raises(ValueError, match="exactly twice"):
+        ResistanceProblem(solver, covariant(lambda A: contract("ij,jk", A, A))).value(params)
+    with pytest.raises(ValueError, match="not covariant"):
+        ResistanceProblem(solver, covariant(lambda R: R[0, 0]))
+
+
+def test_force_free_tensors_balance_and_metric():
+    resistance = _radial()[0].solve(_radial()[1])
+    tensors = force_free_tensors(resistance)
+    strains = affine_modes()[1][6:]
+    rate = 0.3 * strains[0] - 0.2 * strains[3]
+    coordinates = np.einsum("aij,ij->a", strains, rate)
+    # The compensating rigid motion leaves no net force or torque.
+    rigid = -np.r_[np.einsum("kij,ij->k", tensors["connection_U"], rate),
+                   np.einsum("kij,ij->k", tensors["connection_Omega"], rate)]
+    assert np.allclose(resistance[:6] @ np.r_[rigid, coordinates], 0, atol=1e-12)
+    work = np.r_[rigid, coordinates] @ resistance @ np.r_[rigid, coordinates]
+    assert np.isclose(np.einsum("ij,ijkl,kl->", rate, tensors["shape_metric"], rate), work)
+    sphere = force_free_tensors(StokesObject(shape_L=1, response_L=3, use_numba=False).solve())
+    assert np.allclose(sphere["connection_U"], 0, atol=1e-10)
+
+
+def test_rotation_slice_and_centroid_constraints_hold():
+    solver, params = _radial(shape_L=2, response_L=3, size=0.05)
+    objective = covariant(lambda A, C: trace(A) / trace(C))
+    result = optimize_shape(solver, objective, params, volume=1.0, bounds=(-0.3, 0.3),
+                            options={"maxiter": 20})
+    assert result.symmetry[0]["rotation"]
+    generators = rotation_generators(solver.geometry)
+    slice_rows = np.einsum("kpq,q->kp", generators, params)
+    assert np.abs(slice_rows @ (result.params - params)).max() < 1e-6
+    assert np.abs(result.quantities["centroid"]).max() < 1e-6
+    second = ResistanceProblem(solver, objective, volume=1.0).quantities(
+        result.canonical_params)["second_moment"]
+    assert np.allclose(second, np.diag(np.diag(second)), atol=1e-10)
+    assert second[0, 0] >= second[1, 1] >= second[2, 2]
+
+
+def test_relabeling_directions_are_flagged():
+    geometry = JaxGeometry(
+        lambda d, q: q[:3] * (d + q[3:]) / jnp.linalg.norm(d + q[3:], axis=1, keepdims=True),
+        np.r_[AXES, 0.1, 0.0, 0.0])
+    fractions, _, flagged = relabeling_directions(geometry)
+    assert len(flagged) == 3 and fractions[2] < 1e-12 and fractions[3] > 0.2
+    solver = StokesObject(geometry=geometry, response_L=2, use_numba=False)
+    with pytest.warns(UserWarning, match="slide points along"):
+        optimize_shape(solver, lambda A: A[0, 0], options={"maxiter": 1})

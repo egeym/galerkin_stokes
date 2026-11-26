@@ -41,6 +41,8 @@ Importing this module imports JAX and enables 64-bit floats.
 """
 
 
+import time
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -282,11 +284,12 @@ class StokesOptimizer:
     origin        "reaction" (default), "centroid", "solver" or a 3-vector.
     gauge         "auto" freezes detected gauge directions, None keeps all.
     response_L    density resolution; solver_options go to StokesObject.
+    verbose       print what the run decides and one line per iteration.
     """
 
     def __init__(self, geometry, objective, *, maximize=False, penalties=(), constraints=(),
                  bounds=None, volume="initial", origin="reaction", gauge="auto",
-                 response_L=5, solver_options=None, gauge_tolerance=1e-3):
+                 response_L=5, solver_options=None, gauge_tolerance=1e-3, verbose=True):
         self.geometry = geometry
         self.objective = objective
         self.maximize = maximize
@@ -309,6 +312,11 @@ class StokesOptimizer:
                                          volume=self.volume, origin=origin)
         self.params0 = None
         self._penalty = None
+        self.verbose = verbose
+
+    def _log(self, message):
+        if self.verbose:
+            print(message, flush=True)
 
     # Evaluation.
 
@@ -354,7 +362,15 @@ class StokesOptimizer:
         self.params0 = p0
         self._penalty = None
         names = geometry.free_names
+        log = self._log
+        log(f"StokesOptimizer: {'maximize' if self.maximize else 'minimize'} "
+            f"{getattr(self.objective, '__name__', 'objective')} over {len(names)} parameters "
+            f"of {geometry.name} at response_L {self.response_L} ({method})")
+        started = time.perf_counter()
         initial = self.problem.value(p0)
+        first = time.perf_counter() - started
+        log(f"  first solve and gradient took {first:.1f} s, including JAX compilation; "
+            f"each iteration needs one or two solves")
         penalty = self._penalty_function()
         # SLSQP and L-BFGS-B use absolute tolerances, so scale to order one.
         scale = max(abs(initial), float(penalty(jnp.asarray(p0))[0]), 1e-300)
@@ -371,6 +387,16 @@ class StokesOptimizer:
             {"type": kind, "fun": lambda p, i=i: self.problem.value(p, i),
              "jac": lambda p, i=i: self.problem.gradient(p, i)}
             for i, (_, kind) in enumerate(self.constraints, start=1)]
+        symmetry = self.problem.symmetry(p0)[0]
+        invariant = bool(symmetry["rotation"] and symmetry["translation"])
+        log(f"  objective is {'' if invariant else 'not '}invariant under rigid motions"
+            + (" (mirror " + symmetry["mirror"] + ")" if invariant else
+               ", so the body's orientation and position are optimized too"))
+        origin = {"reaction": "center of reaction", "centroid": "volume centroid",
+                  "solver": "solver origin"}.get(self.origin, "given origin") \
+            if isinstance(self.origin, str) else "given origin"
+        log(f"  tensors about the {origin}; " + ("volume free" if self.problem.volume is False else
+                            f"volume fixed at {self.problem.volume:.6g} by rescaling"))
         gauge = np.zeros((0, len(p0)))
         if self.gauge == "auto":
             gauge = self.gauge_report(p0)[2]
@@ -378,6 +404,13 @@ class StokesOptimizer:
                 rows = np.linalg.qr(gauge.T)[0].T
                 scipy_constraints.append({"type": "eq", "fun": lambda p: rows @ (p - p0),
                                           "jac": lambda p: rows})
+            kinds = "rigid motion, dilation or relabeling" if invariant else \
+                "dilation or relabeling"
+            log(f"  {len(gauge)} gauge direction(s) frozen ({kinds} only)" if len(gauge)
+                else "  no gauge directions found")
+            for row in gauge:
+                top = np.argsort(-np.abs(row))[:3]
+                log("    " + ", ".join(f"{row[k]:+.2f} {names[k]}" for k in top))
         bounds = None
         if self.bounds:
             unknown = set(self.bounds) - set(names)
@@ -385,9 +418,16 @@ class StokesOptimizer:
                 raise KeyError(f"Unknown bounds {sorted(unknown)}. Free parameters: {names}.")
             bounds = [self.bounds.get(name, (None, None)) for name in names]
         history = [initial]
+        log(f"  iter {0:4d}  objective {initial:+.6e}")
+        last = [p0.copy()]
 
         def record(p, *args):
-            history.append(self.problem.value(np.asarray(p)))
+            p = np.asarray(getattr(p, "x", p))
+            history.append(self.problem.value(p))
+            log(f"  iter {len(history) - 1:4d}  objective {history[-1]:+.6e}  "
+                f"step {np.linalg.norm(p - last[0]):.2e}  "
+                f"{time.perf_counter() - started:7.1f} s")
+            last[0] = p.copy()
             if callback is not None:
                 callback(geometry.unflatten(jnp.asarray(p)))
 
@@ -400,7 +440,11 @@ class StokesOptimizer:
                                 volume=self.problem.volume, origin=self.origin, gauge=None,
                                 response_L=self.response_L + 2,
                                 solver_options=self.solver_options)
+        finer.verbose = False
         finer_value = finer.problem.value(flat)
+        log(f"  done in {time.perf_counter() - started:.1f} s: {result.message}. Objective "
+            f"{value:.6g}; changes by {abs(finer_value - value) / max(abs(value), 1e-300):.1e} "
+            f"at response_L {self.response_L + 2}")
         return OptimizationResult(
             geometry=geometry, params=geometry.unflatten(jnp.asarray(flat)), flat=flat,
             objective=value, penalty=extra, history=history, success=bool(result.success),

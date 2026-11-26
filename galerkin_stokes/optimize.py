@@ -330,7 +330,10 @@ class ResistanceProblem:
         params = np.asarray(params, dtype=float)
         if self._cache is not None and np.array_equal(self._cache[0], params):
             return self._cache[1]
-        resistance, jacobian = self.solver.solve(params, jacobian=True)
+        # Adjoint path: solve once, then contract the kernel derivative only
+        # with each functional's df/dR instead of forming dR/dp.
+        state = self.solver.forward(params)
+        resistance = state["resistance"]
         self.solves += 1
         moment, moment_jacobian = self.moments(params, jacobian=True)
         if self.volume is None:
@@ -341,7 +344,7 @@ class ResistanceProblem:
         d_resistance, d_moment, d_params = (
             jax.tree_util.tree_map(np.asarray, g)
             for g in self._gradients(resistance, moment, params))
-        gradients = np.einsum("fij,ijh->fh", d_resistance, jacobian) + d_params
+        gradients = self.solver.adjoint_gradient(state, d_resistance) + d_params
         for d_value, d_shape in zip(d_moment, moment_jacobian):
             gradients += np.tensordot(d_value, d_shape, axes=d_shape.ndim - 1)
         result = (values, gradients, resistance)

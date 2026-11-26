@@ -388,6 +388,56 @@ class StokesObject:
                 )
         return self.resistance_tensor, self.harmonic_jacobian
 
+    def forward(self, params=None):
+        """Solve once and keep what adjoint_gradient needs. Returns a state dict.
+
+        state["resistance"] is the 11x11 resistance, identical to solve().
+        """
+        params = self.geometry.parameters(params)
+        if self._multipart is not None:
+            return self._multipart.forward(params)
+        matrix, rhs, target_points = self._assemble(params, None)
+        gauge_basis = (np.eye(3) if len(self.response_modes) == 1
+                       else self.geometry.gauge(self, params, None, target_points))
+        factor = cho_factor(gauge_basis.T @ matrix @ gauge_basis)
+        density = gauge_basis @ cho_solve(factor, gauge_basis.T @ rhs)
+        return {"params": params, "matrix": matrix, "rhs": rhs, "points": target_points,
+                "density": density, "resistance": rhs.T @ density}
+
+    def adjoint_gradient(self, state, weights):
+        """Return sum_ij W_ij dR_ij/dp for each weight matrix, without forming dR/dp.
+
+        weights has shape (11, 11) or (F, 11, 11), typically df/dR for F
+        functionals. The kernel derivative is contracted only on the span
+        of the weights, so a weight of rank r costs about (r / 11)**2 of
+        the full Jacobian's kernel contraction. Returns shape (P,) or (F, P).
+        """
+        weights = np.asarray(weights, dtype=float)
+        single = weights.ndim == 2
+        weights = weights.reshape(-1, 11, 11)
+        weights = (weights + weights.swapaxes(1, 2)) / 2
+        if self._multipart is not None:
+            gradient = self._multipart.adjoint_gradient(state, weights)
+            return gradient[0] if single else gradient
+        params, density = state["params"], state["density"]
+        tangents = self.geometry.point_tangents(self.targets, self.target_geometry_values, params)
+        rhs_derivative = self.geometry.rhs_derivative(self, params, None, tangents)
+        data = np.einsum("ai,ajh->ijh", density, rhs_derivative)
+        gradient = 2 * np.einsum("fij,ijh->fh", weights, data)
+        basis, reduced = _weight_span(weights)
+        if basis.shape[1]:
+            kernel = self._contract_kernel_derivative(
+                params, np.eye(3), density @ basis, state["points"], tangents)
+            gradient -= np.einsum("fkl,klh->fh", reduced, kernel)
+        if len(self.response_modes) > 1:
+            gauge_derivative = self.geometry.gauge_vector_derivative(self, params, None, tangents)
+            if gauge_derivative is not None:
+                gauge = self.geometry.gauge_vector(self, params, None, state["points"])
+                multipliers = gauge @ (state["rhs"] - state["matrix"] @ density) / (gauge @ gauge)
+                pairing = np.einsum("ah,ai->ih", gauge_derivative, density)
+                gradient -= 2 * np.einsum("fij,ih,j->fh", weights, pairing, multipliers)
+        return gradient[0] if single else gradient
+
     def _contract_kernel_derivative(self, params, linear, density_coefficients, target_points,
                                     target_tangents):
         """Compute C.T dK C for all shape parameters without assembling dK."""
@@ -406,10 +456,11 @@ class StokesObject:
         (m.f) (u.g) + (u.f) (m.g) - (u.m) (f.g + 3 (u.f) (u.g)).
         """
         count = self.geometry.parameter_count
-        derivative = np.zeros((11, 11, count))
+        columns = density_coefficients.shape[1]
+        derivative = np.zeros((columns, columns, count))
         if not count:
             return derivative
-        density_modes = density_coefficients.reshape(len(self.response_modes), 3, 11)
+        density_modes = density_coefficients.reshape(len(self.response_modes), 3, columns)
         target_densities = np.einsum("qa,acj->qcj", self.tests, density_modes)
         flat_modes = density_coefficients.reshape(len(self.response_modes), -1)
         target_motions = target_tangents @ linear.T
@@ -420,7 +471,7 @@ class StokesObject:
                 self.prefactor * self.weights[rows, None] * self.source_weights / distance**2
             )
             target_density = target_densities[rows]
-            source_density = (basis @ flat_modes).reshape(*basis.shape[:2], 3, 11)
+            source_density = (basis @ flat_modes).reshape(*basis.shape[:2], 3, columns)
             motion = (target_motions[rows, None]
                       - self.geometry.point_tangents(sources, values, params) @ linear.T)
             # Batched small products and tensordot keep every step a BLAS call.
@@ -434,7 +485,7 @@ class StokesObject:
             motion_source = (
                 np.swapaxes(motion.reshape(batch, sources_per_target, -1), 1, 2)
                 @ (weights[..., None] * source_pair)
-            ).reshape(batch, count, 3, 11)
+            ).reshape(batch, count, 3, columns)
             derivative += np.tensordot(
                 target_density, motion_source, axes=([0, 1], [0, 2])).transpose(0, 2, 1)
             # (u.f)(m.g)
@@ -449,11 +500,12 @@ class StokesObject:
     def _contract_separable(self, params, linear, density_coefficients, target_points):
         """Contract dK in Numba for tangents of the form w_h(omega) d(omega)."""
         geometry = self.geometry
-        # Evaluate the eleven Galerkin densities at targets and sources.
+        columns = density_coefficients.shape[1]
+        # Evaluate the Galerkin densities at targets and sources.
         # Both density arrays use Cartesian components in the spatial frame.
-        density_modes = density_coefficients.reshape(len(self.response_modes), 3, 11)
+        density_modes = density_coefficients.reshape(len(self.response_modes), 3, columns)
         target_densities = np.einsum("qa,acj->qcj", self.tests, density_modes)
-        derivative = np.zeros((11, 11, geometry.parameter_count))
+        derivative = np.zeros((columns, columns, geometry.parameter_count))
         if not geometry.parameter_count:
             return derivative
         target_weights, target_directions = geometry.separable_tangents(
@@ -491,3 +543,12 @@ def _as_slice(indices):
     if indices == list(range(indices[0], indices[-1] + 1)):
         return slice(indices[0], indices[-1] + 1)
     return np.asarray(indices)
+
+
+def _weight_span(weights):
+    """Orthonormal basis Q of the weights' column space and Q.T W Q per weight."""
+    stacked = weights.reshape(-1, weights.shape[-1])
+    _, singular, vt = np.linalg.svd(stacked, full_matrices=False)
+    keep = singular > 1e-12 * max(singular.max(initial=0), 1e-300)
+    basis = vt[keep].T
+    return basis, np.einsum("ak,fab,bl->fkl", basis, weights, basis)

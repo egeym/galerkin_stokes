@@ -54,6 +54,8 @@ class MultiPartSystem:
         self._cross = jax.jit(self._cross_block)
         self._cross_pairing = jax.jit(jax.jacfwd(self._cross_pairing_value, argnums=0),
                                      static_argnums=(1, 2))
+        self._cross_weighted = jax.jit(jax.jacrev(self._cross_weighted_value, argnums=0),
+                                       static_argnums=(1, 2))
 
     # Smooth cross interaction between two parts.
 
@@ -84,7 +86,66 @@ class MultiPartSystem:
         size = max(np.ptp(p, axis=0).max() for p in points) / 2
         return gap, self._unit_spacing * size
 
+    def forward(self, params):
+        resistance, _, state = self._solve_state(params)
+        return state
+
+    def adjoint_gradient(self, state, weights):
+        """Weighted shape gradient; see StokesObject.adjoint_gradient."""
+        from .solver import _weight_span
+
+        params, density = state["params"], state["density"]
+        size = 3 * self.modes
+        basis, reduced = _weight_span(weights)
+        reduced_density = density @ basis
+        gradient = np.zeros((len(weights), self.composite.parameter_count))
+        residual = state["rhs"] - state["matrix"] @ density
+        for i, solver in enumerate(self.solvers):
+            rows = slice(i * size, (i + 1) * size)
+            part_density = density[rows]
+            tangents = solver.geometry.point_tangents(
+                solver.targets, solver.target_geometry_values, params)
+            rhs_derivative = solver.geometry.rhs_derivative(solver, params, None, tangents)
+            data = np.einsum("ai,ajh->ijh", part_density, rhs_derivative)
+            gradient += 2 * np.einsum("fij,ijh->fh", weights, data)
+            if basis.shape[1]:
+                kernel = solver._contract_kernel_derivative(
+                    params, np.eye(3), reduced_density[rows], state["points"][i], tangents)
+                gradient -= np.einsum("fkl,klh->fh", reduced, kernel)
+            if self.modes > 1:
+                gauge_derivative = solver.geometry.gauge_vector_derivative(
+                    solver, params, None, tangents)
+                if gauge_derivative is not None:
+                    g = solver.geometry.gauge_vector(solver, params, None, state["points"][i])
+                    multipliers = g @ residual[rows] / (g @ g)
+                    pairing = np.einsum("ah,ai->ih", gauge_derivative, part_density)
+                    gradient -= 2 * np.einsum("fij,ih,j->fh", weights, pairing, multipliers)
+        if basis.shape[1]:
+            # Cross blocks: one reverse pass of the weighted pairing per functional.
+            for i in range(len(self.solvers)):
+                for j in range(len(self.solvers)):
+                    if i != j:
+                        gradient -= np.asarray(self._cross_weighted(
+                            jnp.asarray(params), i, j,
+                            jnp.asarray(reduced_density[i * size:(i + 1) * size]),
+                            jnp.asarray(reduced_density[j * size:(j + 1) * size]),
+                            jnp.asarray(reduced)))
+        return gradient
+
+    def _cross_weighted_value(self, vector, i, j, left, right, reduced):
+        return jnp.einsum("fkl,kl->f", reduced,
+                          self._cross_pairing_value(vector, i, j, left, right))
+
     def solve(self, params, jacobian):
+        resistance, parts, state = self._solve_state(params)
+        if not jacobian:
+            return resistance, None
+        matrix, rhs, density, points = (state["matrix"], state["rhs"], state["density"],
+                                        state["points"])
+        size = 3 * self.modes
+        return resistance, self._full_jacobian(params, parts, size, matrix, rhs, density, points)
+
+    def _solve_state(self, params):
         parts = len(self.solvers)
         gap, spacing = self.minimum_gap(params)
         if parts > 1 and gap < self.gap_warning * spacing:
@@ -112,9 +173,11 @@ class MultiPartSystem:
         factor = cho_factor(gauge.T @ matrix @ gauge)
         density = gauge @ cho_solve(factor, gauge.T @ rhs)
         resistance = rhs.T @ density
-        if not jacobian:
-            return resistance, None
+        state = {"params": params, "matrix": matrix, "rhs": rhs, "density": density,
+                 "points": points, "resistance": resistance}
+        return resistance, parts, state
 
+    def _full_jacobian(self, params, parts, size, matrix, rhs, density, points):
         count = self.composite.parameter_count
         data_term = np.zeros((11, 11, count))
         kernel_term = np.zeros((11, 11, count))
@@ -146,4 +209,4 @@ class MultiPartSystem:
                     kernel_term += np.asarray(cross)
         harmonic_jacobian = (data_term + data_term.swapaxes(0, 1)
                              - (kernel_term + kernel_term.swapaxes(0, 1)) / 2 - correction)
-        return resistance, harmonic_jacobian
+        return harmonic_jacobian

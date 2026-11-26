@@ -71,3 +71,28 @@ def test_penalties_have_exact_gradients():
         e = jnp.zeros_like(p).at[k].set(step)
         fd = (penalty(p + e)[0] - penalty(p - e)[0]) / (2 * step)
         assert np.isclose(gradient[k], fd, rtol=1e-5, atol=1e-8)
+
+
+@pytest.mark.parametrize("kind", ["radial", "composite"])
+def test_adjoint_gradient_matches_full_jacobian(kind):
+    from galerkin_stokes import RadialHarmonicGeometry
+
+    rng = np.random.default_rng(0)
+    if kind == "radial":
+        geometry = RadialHarmonicGeometry(2)
+        params = 0.05 * rng.standard_normal(geometry.parameter_count)
+    else:
+        geometry = Composite({"a": Rod(2.0, 0.4), "b": Ellipsoid([0.5, 0.4, 0.3])},
+                             params={"d": [1.5, 0.2, 0.3]},
+                             place=lambda p: {"b": (jnp.eye(3), p.d)})
+        params = None
+    solver = StokesObject(geometry=geometry, response_L=3, **FAST)
+    _, jacobian = solver.solve(params, jacobian=True)
+    weights = rng.standard_normal((3, 11, 11))
+    weights[1] = np.outer(rng.standard_normal(11), rng.standard_normal(11))
+    weights[2] = 0
+    weights[2, 0, 0] = 1
+    state = solver.forward(params)
+    expected = np.einsum("fij,ijh->fh", weights, jacobian)
+    assert np.allclose(solver.adjoint_gradient(state, weights), expected,
+                       atol=1e-12 * np.abs(expected).max())

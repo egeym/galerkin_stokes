@@ -623,3 +623,33 @@ def optimize_shape(solver, objective, params0=None, *, maximize=False, constrain
 def _centroid_jacobian(moments, params):
     (volume, first, _), (d_volume, d_first, _) = moments(params, jacobian=True)
     return d_first / volume - np.outer(first, d_volume) / volume**2
+
+
+def resistance_tensors(solver, params=None, *, origin="reaction", volume=None):
+    """Named tensors exactly as objectives see them, after one solve.
+
+    Returns the dict of ResistanceFunctional quantities (Kim-Karrila blocks
+    divided by viscosity, force-free tensors, moments) for the shape at
+    params, about origin ("reaction", "centroid", "solver" or a point). With
+    volume=None the shape keeps its own size; pass a volume to rescale it as
+    StokesOptimizer does. Also returns "origin_point", the origin used in
+    solver coordinates, and "scale", the rescaling factor.
+    """
+    flat = solver.geometry.parameters(params)
+    problem = ResistanceProblem(solver, lambda R: R[0, 0],
+                                volume=False if volume is None else volume, origin=origin)
+    resistance = solver.solve(flat)
+    moment = problem.moments(flat)
+    if volume is not None:
+        problem._target_volume = volume
+    quantities = problem._quantities(resistance, moment, jnp.asarray(flat))
+    out = {name: np.asarray(value) for name, value in quantities.items()}
+    volume_now, first = float(moment[0]), np.asarray(moment[1])
+    out["scale"] = 1.0 if volume is None else float((volume / volume_now) ** (1 / 3))
+    if isinstance(origin, str):
+        point = {"reaction": np.asarray(center_of_reaction(resistance)),
+                 "centroid": first / volume_now, "solver": np.zeros(3)}[origin]
+    else:
+        point = np.asarray(origin, dtype=float)
+    out["origin_point"] = out["scale"] * point
+    return out

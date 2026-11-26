@@ -96,3 +96,20 @@ def test_adjoint_gradient_matches_full_jacobian(kind):
     expected = np.einsum("fij,ijh->fh", weights, jacobian)
     assert np.allclose(solver.adjoint_gradient(state, weights), expected,
                        atol=1e-12 * np.abs(expected).max())
+
+
+def test_solver_tensors_match_what_objectives_see():
+    rod = Rod(3.0, 0.4)
+    solver = StokesObject(geometry=rod, response_L=3, viscosity=2.0, **FAST)
+    tensors = solver.tensors()
+    R = solver.solve()
+    center = center_of_reaction(R)
+    assert np.allclose(tensors["origin_point"], center)
+    assert np.allclose(tensors["R"], shift_origin(R, center) / 2.0)
+    assert np.allclose(tensors["B"], tensors["B"].T, atol=1e-12)
+    assert tensors["scale"] == 1.0
+    problem_quantities = StokesOptimizer(rod, DRAG, response_L=3, volume=1.0,
+                                         solver_options={"viscosity": 2.0, **FAST}).quantities()
+    rescaled = solver.tensors(volume=1.0)
+    for name in ("A", "B", "M", "shape_metric", "volume"):
+        assert np.allclose(rescaled[name], problem_quantities[name]), name

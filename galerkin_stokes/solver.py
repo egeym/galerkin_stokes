@@ -391,6 +391,22 @@ class StokesObject:
                 )
         return self.resistance_tensor, self.harmonic_jacobian
 
+    def tensors(self, params=None, *, origin="reaction", volume=None):
+        """Solve and return named tensors exactly as optimizer objectives see them.
+
+        Keys are A, B, B_tilde, C, G, G_tilde, H, H_tilde, M (divided by
+        viscosity), shape_metric, connection_U, connection_Omega, R (the
+        11x11 matrix divided by viscosity, about the origin), volume,
+        centroid, second_moment, origin_point and scale. origin defaults
+        to the center of reaction, where B is symmetric; "centroid",
+        "solver" or a point are the alternatives. volume=None keeps the
+        shape's own size; a number rescales it to that volume first. Needs
+        JAX and a geometry with volume moments (any shape, radial or JAX).
+        """
+        from .problem import resistance_tensors
+
+        return resistance_tensors(self, params, origin=origin, volume=volume)
+
     def forward(self, params=None):
         """Solve once and keep what adjoint_gradient needs. Returns a state dict.
 

@@ -262,10 +262,31 @@ class ResistanceFunctional:
         if self.covariant:
             wrap({name: jnp.zeros(()) for name in names}, names)  # rejects R, params, ...
 
+    @property
+    def label(self):
+        return getattr(self.fn, "__name__", type(self.fn).__name__)
+
     def __call__(self, quantities):
-        if self.covariant:
-            return self.fn(**wrap(quantities, self.names))
-        return self.fn(**{name: quantities[name] for name in self.names})
+        arguments = (wrap(quantities, self.names) if self.covariant
+                     else {name: quantities[name] for name in self.names})
+        try:
+            value = self.fn(**arguments)
+        except Exception as error:
+            shapes = ", ".join(f"{name} {tuple(np.shape(getattr(v, '_array', v)))}"
+                               for name, v in arguments.items())
+            message = (f"{self.label} raised {type(error).__name__}: {error}\n"
+                       f"  It was called with {shapes}"
+                       + (" as Covariant wrappers; use contract(), norm(), trace(), det() "
+                          "or eigenvalues() to form scalars." if self.covariant else "."))
+            try:
+                wrapped = type(error)(message)
+            except Exception:
+                wrapped = RuntimeError(message)
+            raise wrapped from error
+        if jnp.size(value) != 1:
+            raise ValueError(f"{self.label} must return a scalar, but returned shape "
+                             f"{jnp.shape(value)}.")
+        return value
 
 
 class ResistanceProblem:

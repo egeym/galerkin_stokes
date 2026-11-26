@@ -359,6 +359,9 @@ class StokesOptimizer:
         """Optimize from params (default: the geometry's defaults)."""
         geometry = self.geometry
         p0 = np.asarray(geometry.parameters(params), dtype=float)
+        if hasattr(geometry, "check"):
+            # Catch self-intersecting or overlapping shapes before any solve.
+            geometry.check(geometry.unflatten(jnp.asarray(p0)), raise_error=True)
         self.params0 = p0
         self._penalty = None
         names = geometry.free_names

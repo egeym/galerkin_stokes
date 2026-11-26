@@ -91,3 +91,15 @@ def test_composite_placement_names_and_plot(tmp_path):
     two.plot().figure.savefig(tmp_path / "two.png")
     two.save_stl(tmp_path / "two.stl")
     assert (tmp_path / "two.stl").read_text().startswith("solid")
+
+
+def test_check_finds_self_intersection_and_overlap():
+    assert Rod(4.0, 0.3).check() and Helix(1.0, 2.0, 2.0, 0.2).check()
+    assert Rod(20.0, 0.1).check()
+    report = Helix(1.0, 0.5, 2.0, 0.4).check()
+    assert not report and "passes through itself" in report.problems[0]
+    pair = Composite({"a": Sphere(1.0), "b": Sphere(1.0)}, params={"d": [0.0, 0.0, 2.5]},
+                     place=lambda p: {"b": (jnp.eye(3), p.d)})
+    assert pair.check() and np.isclose(pair.check().gaps[("a", "b")], 0.5, atol=0.01)
+    with pytest.raises(ValueError, match="overlap"):
+        pair.check({"d": [0.0, 0.0, 1.5]}, raise_error=True)

@@ -259,6 +259,73 @@ class Shape:
             offset += len(points)
         return np.vstack(vertices), np.vstack(all_faces)
 
+    def check(self, params=None, *, resolution=24, raise_error=False):
+        """Check the surface is a valid input before solving.
+
+        Looks for non-finite points, inward orientation, a surface touching
+        itself (points far apart on the sphere that land within half a mesh
+        spacing of each other, as when a helix tube meets the next turn),
+        and, for composites, parts that overlap or touch. Returns a
+        ShapeCheck; with raise_error=True a failed check raises ValueError.
+        """
+        directions, faces = _sphere_mesh(resolution)
+        full = self.full(params)
+        parts = {name: np.asarray(points) for name, points in
+                 self.part_points(jnp.asarray(directions), full).items()}
+        problems, gaps = [], {}
+        meshes = {}
+        for name, points in parts.items():
+            if not np.all(np.isfinite(points)):
+                problems.append(f"{name}: the map returns non-finite points.")
+                continue
+            volume = _signed_volume(points, faces)
+            if volume == 0:
+                problems.append(f"{name}: the surface encloses no volume.")
+                continue
+            part_faces = faces if volume > 0 else faces[:, ::-1]
+            meshes[name] = (points, part_faces)
+            spacing = _node_spacing(points, part_faces)
+            distance = np.linalg.norm(points[:, None] - points[None], axis=-1)
+            # Points that are close in space but far apart along the surface
+            # mean the surface meets itself. Across a thin tube the ratio is
+            # 2 / pi, so a quarter is safely below any valid surface.
+            along = _surface_distance(points, part_faces)
+            touching = ((distance < 0.25 * along)
+                        & (distance < np.minimum(spacing[:, None], spacing[None])))
+            # Self-overlap: just inside the surface, a simple body has winding
+            # number one; where the surface passes through itself it has two.
+            normals = np.zeros_like(points)
+            face_normals = np.cross(points[part_faces[:, 1]] - points[part_faces[:, 0]],
+                                    points[part_faces[:, 2]] - points[part_faces[:, 0]])
+            for k in range(3):
+                np.add.at(normals, part_faces[:, k], face_normals)
+            normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+            inner = points - 0.1 * spacing[:, None] * normals
+            winding = _winding(inner, points, part_faces)
+            if np.any(winding > 1.5):
+                k = int(np.argmax(winding))
+                problems.append(f"{name}: the surface passes through itself near "
+                                f"{points[k].round(3)}.")
+            elif np.any(touching):
+                i, j = np.argwhere(touching)[0]
+                problems.append(f"{name}: the surface touches itself near {points[i].round(3)}"
+                                f" (sphere directions {directions[i].round(2)} and "
+                                f"{directions[j].round(2)} map {distance[i, j]:.2g} apart).")
+        names = list(meshes)
+        for a in range(len(names)):
+            for b in range(a + 1, len(names)):
+                pa, fa = meshes[names[a]]
+                pb, fb = meshes[names[b]]
+                gap = float(np.linalg.norm(pa[:, None] - pb[None], axis=-1).min())
+                gaps[(names[a], names[b])] = gap
+                inside = (_winding(pa, pb, fb) > 0.5).any() or (_winding(pb, pa, fa) > 0.5).any()
+                if inside:
+                    problems.append(f"Parts {names[a]} and {names[b]} overlap.")
+        result = ShapeCheck(problems, gaps)
+        if raise_error and problems:
+            raise ValueError(f"{self.name} is not a valid surface:\n  " + "\n  ".join(problems))
+        return result
+
     def save_stl(self, path, params=None, resolution=48):
         """Write an ASCII STL of the surface."""
         vertices, faces = self.mesh(params, resolution)
@@ -334,6 +401,57 @@ def _sphere_mesh(rings):
             faces += [[a, c, b], [b, c, d]]
     faces += [[south, index(rings - 2, j + 1), index(rings - 2, j)] for j in range(count)]
     return directions, np.array(faces)
+
+
+class ShapeCheck:
+    """Result of Shape.check(): ok, problems (list of str), gaps between parts."""
+
+    def __init__(self, problems, gaps):
+        self.problems = list(problems)
+        self.gaps = dict(gaps)
+        self.ok = not self.problems
+
+    def __bool__(self):
+        return self.ok
+
+    def __repr__(self):
+        lines = ["ShapeCheck: ok" if self.ok else "ShapeCheck: problems found"]
+        lines += [f"  {problem}" for problem in self.problems]
+        lines += [f"  gap {a}-{b}: {gap:.3g}" for (a, b), gap in self.gaps.items()]
+        return "\n".join(lines)
+
+
+def _node_spacing(points, faces):
+    """Longest edge touching each node."""
+    spacing = np.zeros(len(points))
+    for a, b in ((0, 1), (1, 2), (2, 0)):
+        length = np.linalg.norm(points[faces[:, a]] - points[faces[:, b]], axis=1)
+        np.maximum.at(spacing, faces[:, a], length)
+        np.maximum.at(spacing, faces[:, b], length)
+    return spacing
+
+
+def _surface_distance(points, faces):
+    """All-pairs shortest path along mesh edges."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import shortest_path
+
+    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    length = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+    graph = coo_matrix((length, (edges[:, 0], edges[:, 1])), shape=(len(points),) * 2)
+    return shortest_path(graph.tocsr(), directed=False)
+
+
+def _winding(queries, points, faces):
+    """Winding number of a closed outward mesh around each query point."""
+    a = points[faces[:, 0]][None] - queries[:, None]
+    b = points[faces[:, 1]][None] - queries[:, None]
+    c = points[faces[:, 2]][None] - queries[:, None]
+    la, lb, lc = (np.linalg.norm(v, axis=-1) for v in (a, b, c))
+    numerator = np.einsum("qfi,qfi->qf", a, np.cross(b, c))
+    denominator = (la * lb * lc + np.einsum("qfi,qfi->qf", a, b) * lc
+                   + np.einsum("qfi,qfi->qf", b, c) * la + np.einsum("qfi,qfi->qf", c, a) * lb)
+    return np.arctan2(numerator, denominator).sum(axis=1) / (2 * np.pi)
 
 
 def _signed_volume(vertices, faces):

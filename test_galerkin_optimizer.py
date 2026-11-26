@@ -113,3 +113,25 @@ def test_solver_tensors_match_what_objectives_see():
     rescaled = solver.tensors(volume=1.0)
     for name in ("A", "B", "M", "shape_metric", "volume"):
         assert np.allclose(rescaled[name], problem_quantities[name]), name
+
+
+def test_objective_errors_name_the_function_and_its_arguments():
+    def broken(A, G):
+        return jnp.sum(A @ jnp.ones(4)) + jnp.sum(G)  # shapes do not match
+
+    with pytest.raises(Exception, match=r"(?s)broken raised .*called with A \(3, 3\), G"):
+        StokesOptimizer(Ellipsoid([1.0, 1.2, 0.8]), broken, response_L=2,
+                        solver_options=FAST).evaluate()
+
+    def vector(A):
+        return jnp.diag(A)
+
+    with pytest.raises(ValueError, match="must return a scalar"):
+        StokesOptimizer(Ellipsoid([1.0, 1.2, 0.8]), vector, response_L=2,
+                        solver_options=FAST).evaluate()
+
+
+def test_run_rejects_invalid_shapes_before_solving():
+    with pytest.raises(ValueError, match="passes through itself"):
+        StokesOptimizer(Helix(1.0, 0.5, 2.0, 0.4), DRAG, response_L=2,
+                        solver_options=FAST).run(maxiter=1)

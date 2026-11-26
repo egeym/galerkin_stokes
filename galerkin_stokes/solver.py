@@ -9,7 +9,7 @@ from .geometry import Geometry, RadialHarmonicGeometry, SurfaceMapGeometry, _lin
 from .harmonics import harmonics, product_sphere_rule
 from .kernels import njit
 from .kernels import _contract_motion_batch, _inner_stokeslet  # noqa: F401  (None without Numba)
-from .memory import auto_cache_bytes
+from .memory import reserve_auto_cache
 
 # Working memory per batch of targets. Larger batches mean fewer geometry
 # calls, which matters for JAX geometries, whose every call has a fixed
@@ -34,11 +34,12 @@ class StokesObject:
     mapped source points within source_cache_bytes. Call
     clear_surface_cache() after changing the map or anything it closes over.
     source_cache_bytes="auto" (the default) budgets half of the memory
-    available when the solver is built, capped at what the full cache needs;
-    source_cache_full_bytes and source_cache_bytes report both. Pass an
-    integer to fix the budget, or 0 to stream every target. Each solver
-    sizes itself on its own, so pass explicit budgets when several large
-    solvers will be alive at once.
+    available when the solver is built, minus what other live "auto"
+    solvers already hold, capped at what the full cache needs;
+    source_cache_full_bytes and source_cache_bytes report both. Because
+    the pool is shared, many solvers alive at once (composite parts,
+    resolution checks) cannot overcommit memory. Pass an integer to fix
+    the budget, or 0 to stream every target.
     """
 
     def __init__(self, viscosity=1, mesh=None, shape_L=None, response_L=5,
@@ -164,7 +165,9 @@ class StokesObject:
             self._source_table_bytes += len(self.source_weights) * 3 * np.dtype(float).itemsize
         self.source_cache_full_bytes = len(self.targets) * self._source_table_bytes
         if automatic:
-            source_cache_bytes = auto_cache_bytes()
+            # One pool shared by every live automatic solver, so several
+            # solvers (composite parts, resolution checks) cannot overcommit.
+            source_cache_bytes = reserve_auto_cache(self, self.source_cache_full_bytes)
         # The budget actually used never exceeds the full cache.
         self.source_cache_bytes = int(min(source_cache_bytes, self.source_cache_full_bytes))
         self._cached_targets = min(

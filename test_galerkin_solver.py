@@ -329,3 +329,22 @@ def test_generic_rhs_and_gauge_derivatives_match_finite_differences():
         difference = (solver.solve(coefficients + shift)
                       - solver.solve(coefficients - shift)) / (2 * step)
         assert np.abs(difference - jacobian[:, :, mode]).max() <= 1e-7 * np.abs(difference).max()
+
+
+def test_auto_cache_budgets_share_one_pool(monkeypatch):
+    import gc
+
+    import galerkin_stokes.memory as memory
+    gc.collect()
+    probe = StokesObject(shape_L=2, response_L=3, use_numba=False, source_cache_bytes=0)
+    available = 3 * probe.source_cache_full_bytes // 2  # the pool holds 3/4 of one cache
+    monkeypatch.setattr(memory, "available_memory_bytes", lambda: available)
+    held = memory.outstanding_auto_cache_bytes()
+    first = StokesObject(shape_L=2, response_L=3, use_numba=False)
+    second = StokesObject(shape_L=2, response_L=3, use_numba=False)
+    pool = max(0, available // 2 - held)
+    assert first.source_cache_bytes + second.source_cache_bytes <= pool
+    assert second.source_cache_bytes == max(0, pool - first.source_cache_bytes)
+    del first, second
+    gc.collect()
+    assert memory.outstanding_auto_cache_bytes() == held

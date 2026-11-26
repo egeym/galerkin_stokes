@@ -3,6 +3,7 @@
 import re
 import subprocess
 import sys
+import weakref
 
 FALLBACK_CACHE_BYTES = 128 * 1024**2
 
@@ -56,3 +57,26 @@ def auto_cache_bytes(fraction=0.5):
         raise ValueError("fraction must be in (0, 1].")
     available = available_memory_bytes()
     return FALLBACK_CACHE_BYTES if available is None else int(fraction * available)
+
+
+# Budgets granted to live solvers with source_cache_bytes="auto". Caches
+# fill lazily, so free memory alone would let several solvers claim the same
+# bytes; subtracting outstanding grants keeps them inside one shared pool.
+_GRANTS = weakref.WeakKeyDictionary()
+
+
+def reserve_auto_cache(owner, full_bytes):
+    """Grant owner an automatic budget from the shared pool and record it.
+
+    The pool is auto_cache_bytes() minus what other live automatic solvers
+    already hold. The grant is released when owner is garbage collected.
+    """
+    outstanding = sum(_GRANTS.values())
+    grant = int(max(0, min(full_bytes, auto_cache_bytes() - outstanding)))
+    _GRANTS[owner] = grant
+    return grant
+
+
+def outstanding_auto_cache_bytes():
+    """Total automatic cache budget held by live solvers."""
+    return sum(_GRANTS.values())

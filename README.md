@@ -26,7 +26,7 @@ them.
 
 ```sh
 python -m pip install numpy scipy jax numba matplotlib   # numba and matplotlib are optional
-pytest -q                                                # 92 tests, about 2 minutes
+pytest -q                                                # 101 tests, about 2 minutes
 ```
 
 `galerkin_stokes` itself needs only NumPy and SciPy. The shapes, optimizer,
@@ -62,7 +62,7 @@ from galerkin_stokes import Surface
 
 peanut = Surface(lambda d, p: d * (1 + p.bulge * d[:, 2:3] ** 2),
                  {"bulge": 0.4}, degree=4)
-peanut.plot()
+peanut.show()
 ```
 
 `shape.fix("radius")` or `shape.fix(radius=0.2)` holds a parameter constant.
@@ -80,7 +80,9 @@ two_rods = Composite(
 ).fix("rod1.radius", "rod2.radius")
 
 two_rods.free_names   # ['angle', 'rod1.length', 'rod2.length', 'separation[0]', ...]
-two_rods.plot(); two_rods.save_stl("two_rods.stl")
+two_rods.show()        # parts, placements, gaps and check results, no solve
+two_rods.show(angle=1.2, views="ortho")   # preview other values in projections
+two_rods.save_stl("two_rods.stl")
 R = StokesObject(geometry=two_rods, response_L=5).solve()
 ```
 
@@ -101,7 +103,7 @@ opt = StokesOptimizer(two_rods, chirality, maximize=True, response_L=5,
                       bounds={"rod1.length": (1, 4), "rod2.length": (1, 4)})
 result = opt.run(maxiter=50)  # prints its decisions and one line per iteration
 print(result)          # objective, iterations, resolution check, symmetry, gauge, parameters
-result.plot(); result.plot_history()
+result.plot(); result.plot_history()   # plot() overlays the result on the start
 result.params.angle    # optimized named parameters
 result.quantities      # every block at the optimum, as NumPy arrays
 result.save("run.npz") # reload with OptimizationResult.load("run.npz", two_rods)
@@ -404,7 +406,8 @@ galerkin_stokes/
   solver.py        StokesObject: assembly, solve, Jacobian, forward/adjoint_gradient
   multipart.py     block system for Composite shapes
   geometry.py      Geometry interface, RadialHarmonicGeometry, SurfaceMapGeometry
-  shapes.py        named-parameter JAX shapes, Composite, plot/mesh/STL
+  shapes.py        named-parameter JAX shapes, Composite, check/mesh/STL
+  bodyview.py      Shape.show() and Shape.compare(): annotated, solve-free views
   jax_geometry.py  JaxGeometry: any JAX map with a flat parameter vector
   affine.py        affine modes, AffineConfiguration, kim_karrila_tensors
   harmonics.py     real spherical harmonics and sphere rules

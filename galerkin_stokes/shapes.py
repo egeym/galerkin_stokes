@@ -273,7 +273,7 @@ class Shape:
         parts = {name: np.asarray(points) for name, points in
                  self.part_points(jnp.asarray(directions), full).items()}
         problems, gaps = [], {}
-        meshes = {}
+        meshes, locations, closest = {}, [], {}
         for name, points in parts.items():
             if not np.all(np.isfinite(points)):
                 problems.append(f"{name}: the map returns non-finite points.")
@@ -285,13 +285,12 @@ class Shape:
             part_faces = faces if volume > 0 else faces[:, ::-1]
             meshes[name] = (points, part_faces)
             spacing = _node_spacing(points, part_faces)
-            distance = np.linalg.norm(points[:, None] - points[None], axis=-1)
             # Points that are close in space but far apart along the surface
             # mean the surface meets itself. Across a thin tube the ratio is
-            # 2 / pi, so a quarter is safely below any valid surface.
-            along = _surface_distance(points, part_faces)
-            touching = ((distance < 0.25 * along)
-                        & (distance < np.minimum(spacing[:, None], spacing[None])))
+            # 2 / pi, so a quarter is safely below any valid surface. Only
+            # pairs closer than a mesh spacing are candidates.
+            pairs, distance, along = _close_pairs(points, part_faces, spacing)
+            touching = distance < 0.25 * along
             # Self-overlap: just inside the surface, a simple body has winding
             # number one; where the surface passes through itself it has two.
             normals = np.zeros_like(points)
@@ -306,22 +305,29 @@ class Shape:
                 k = int(np.argmax(winding))
                 problems.append(f"{name}: the surface passes through itself near "
                                 f"{points[k].round(3)}.")
+                locations.append((points[k], f"{name} passes through itself"))
             elif np.any(touching):
-                i, j = np.argwhere(touching)[0]
+                k = int(np.flatnonzero(touching)[0])
+                i, j = pairs[k]
                 problems.append(f"{name}: the surface touches itself near {points[i].round(3)}"
                                 f" (sphere directions {directions[i].round(2)} and "
-                                f"{directions[j].round(2)} map {distance[i, j]:.2g} apart).")
+                                f"{directions[j].round(2)} map {distance[k]:.2g} apart).")
+                locations.append((points[i], f"{name} touches itself"))
         names = list(meshes)
         for a in range(len(names)):
             for b in range(a + 1, len(names)):
                 pa, fa = meshes[names[a]]
                 pb, fb = meshes[names[b]]
-                gap = float(np.linalg.norm(pa[:, None] - pb[None], axis=-1).min())
+                separation = np.linalg.norm(pa[:, None] - pb[None], axis=-1)
+                i, j = np.unravel_index(int(np.argmin(separation)), separation.shape)
+                gap = float(separation[i, j])
                 gaps[(names[a], names[b])] = gap
+                closest[(names[a], names[b])] = (pa[i], pb[j])
                 inside = (_winding(pa, pb, fb) > 0.5).any() or (_winding(pb, pa, fa) > 0.5).any()
                 if inside:
                     problems.append(f"Parts {names[a]} and {names[b]} overlap.")
-        result = ShapeCheck(problems, gaps)
+                    locations.append(((pa[i] + pb[j]) / 2, f"{names[a]} and {names[b]} overlap"))
+        result = ShapeCheck(problems, gaps, locations, closest)
         if raise_error and problems:
             raise ValueError(f"{self.name} is not a valid surface:\n  " + "\n  ".join(problems))
         return result
@@ -342,14 +348,37 @@ class Shape:
                 handle.write(" endloop\nendfacet\n")
             handle.write(f"endsolid {self.name}\n")
 
-    def plot(self, params=None, *, ax=None, resolution=32, backend="matplotlib",
-             color=None, alpha=1.0, show_labels=False):
-        """Draw the surface and return the matplotlib axes (or pyvista plotter).
+    def show(self, params=None, **options):
+        """Draw the shape with its parts, parameters and check() results.
 
-        backend="pyvista" uses pyvista if it is installed. show_labels draws
-        the sphere's latitude and longitude lines mapped onto the surface,
-        which shows how the parameterization spreads points.
+        Solve-free and quick. shape.show(angle=1.2) previews other values;
+        views="ortho" adds front, side and top views; nodes=True overlays
+        the quadrature nodes; mesh=True draws triangle edges; solver=
+        marks the center of reaction when that solver last solved these
+        parameters. See galerkin_stokes.bodyview.show for every option.
         """
+        from .bodyview import show
+
+        return show(self, params, **options)
+
+    def plot(self, params=None, *, show_labels=False, **options):
+        """Alias of show(). show_labels=True is the older name for mesh=True."""
+        if show_labels:
+            options["mesh"] = True
+        return self.show(params, **options)
+
+    def compare(self, first=None, second=None, **options):
+        """Overlay (or mode="side") two parameter sets, listing what changed.
+
+        See galerkin_stokes.bodyview.compare for every option.
+        """
+        from .bodyview import compare
+
+        return compare(self, first, second, **options)
+
+    def _draw(self, params=None, *, ax=None, resolution=32, backend="matplotlib",
+              color=None, alpha=1.0, show_labels=False):
+        """Plain surface drawing used inside other plots. Returns axes or plotter."""
         vertices, faces = self.mesh(params, resolution)
         if backend == "pyvista":
             import pyvista
@@ -404,11 +433,18 @@ def _sphere_mesh(rings):
 
 
 class ShapeCheck:
-    """Result of Shape.check(): ok, problems (list of str), gaps between parts."""
+    """Result of Shape.check(): ok, problems (list of str), gaps between parts.
 
-    def __init__(self, problems, gaps):
+    locations lists (point, text) for each problem that has a place, and
+    closest maps each pair of parts to their nearest points. show() draws
+    both.
+    """
+
+    def __init__(self, problems, gaps, locations=(), closest=None):
         self.problems = list(problems)
         self.gaps = dict(gaps)
+        self.locations = list(locations)
+        self.closest = dict(closest or {})
         self.ok = not self.problems
 
     def __bool__(self):
@@ -431,6 +467,33 @@ def _node_spacing(points, faces):
     return spacing
 
 
+def _close_pairs(points, faces, spacing):
+    """Node pairs closer than both spacings: (pairs, distance, distance along the mesh).
+
+    The mesh distance is only searched up to four times the largest
+    candidate distance, which is all the touching test needs; farther
+    pairs get infinity.
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+    from scipy.spatial import cKDTree
+
+    pairs = np.array(sorted(cKDTree(points).query_pairs(spacing.max())), dtype=int)
+    if len(pairs) == 0:
+        return np.zeros((0, 2), dtype=int), np.zeros(0), np.zeros(0)
+    distance = np.linalg.norm(points[pairs[:, 0]] - points[pairs[:, 1]], axis=1)
+    keep = distance < np.minimum(spacing[pairs[:, 0]], spacing[pairs[:, 1]])
+    pairs, distance = pairs[keep], distance[keep]
+    if len(pairs) == 0:
+        return pairs, distance, distance
+    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    length = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+    graph = coo_matrix((length, (edges[:, 0], edges[:, 1])), shape=(len(points),) * 2).tocsr()
+    sources, row = np.unique(pairs[:, 0], return_inverse=True)
+    table = dijkstra(graph, directed=False, indices=sources, limit=4.0001 * distance.max())
+    return pairs, distance, table[row, pairs[:, 1]]
+
+
 def _surface_distance(points, faces):
     """All-pairs shortest path along mesh edges."""
     from scipy.sparse import coo_matrix
@@ -442,16 +505,31 @@ def _surface_distance(points, faces):
     return shortest_path(graph.tocsr(), directed=False)
 
 
-def _winding(queries, points, faces):
-    """Winding number of a closed outward mesh around each query point."""
-    a = points[faces[:, 0]][None] - queries[:, None]
-    b = points[faces[:, 1]][None] - queries[:, None]
-    c = points[faces[:, 2]][None] - queries[:, None]
-    la, lb, lc = (np.linalg.norm(v, axis=-1) for v in (a, b, c))
-    numerator = np.einsum("qfi,qfi->qf", a, np.cross(b, c))
-    denominator = (la * lb * lc + np.einsum("qfi,qfi->qf", a, b) * lc
-                   + np.einsum("qfi,qfi->qf", b, c) * la + np.einsum("qfi,qfi->qf", c, a) * lb)
-    return np.arctan2(numerator, denominator).sum(axis=1) / (2 * np.pi)
+def _winding(queries, points, faces, chunk=64):
+    """Winding number of a closed outward mesh around each query point.
+
+    Queries outside the mesh's bounding box have winding zero and are
+    skipped; the rest run in chunks, reusing per-vertex differences.
+    """
+    queries = np.asarray(queries, dtype=float)
+    out = np.zeros(len(queries))
+    low, high = points.min(axis=0), points.max(axis=0)
+    rows = np.flatnonzero(np.all((queries >= low) & (queries <= high), axis=1))
+    f0, f1, f2 = faces[:, 0], faces[:, 1], faces[:, 2]
+    for start in range(0, len(rows), chunk):
+        index = rows[start:start + chunk]
+        d = points[None] - queries[index, None]                 # (q, vertices, 3)
+        length = np.sqrt(np.einsum("qvi,qvi->qv", d, d))
+        x, y, z = d[..., 0], d[..., 1], d[..., 2]
+        ax_, ay, az, la = x[:, f0], y[:, f0], z[:, f0], length[:, f0]
+        bx, by, bz, lb = x[:, f1], y[:, f1], z[:, f1], length[:, f1]
+        cx, cy, cz, lc = x[:, f2], y[:, f2], z[:, f2], length[:, f2]
+        numerator = (ax_ * (by * cz - bz * cy) + ay * (bz * cx - bx * cz)
+                     + az * (bx * cy - by * cx))
+        denominator = (la * lb * lc + (ax_ * bx + ay * by + az * bz) * lc
+                       + (bx * cx + by * cy + bz * cz) * la + (cx * ax_ + cy * ay + cz * az) * lb)
+        out[index] = np.arctan2(numerator, denominator).sum(axis=1) / (2 * np.pi)
+    return out
 
 
 def _signed_volume(vertices, faces):

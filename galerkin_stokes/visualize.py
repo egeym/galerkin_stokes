@@ -730,7 +730,7 @@ def plot_glyph(tensor, *, ax=None, center=(0.0, 0.0, 0.0), size=1.0, resolution=
 
 
 def _axes_on_shape(ax, geometry, params, origin, vectors, values, colors, labels, length):
-    geometry.plot(params, ax=ax, alpha=0.25, color="0.7")
+    geometry._draw(params, ax=ax, alpha=0.25, color="0.7")
     largest = np.abs(values).max() or 1.0
     for vector, value, color, label in zip(vectors, values, colors, labels):
         half = length * abs(value) / largest * np.asarray(vector)
@@ -768,7 +768,7 @@ def plot_principal_axes(solver, params=None, tensors=("A", "B", "C"), *, fig=Non
         values, vectors = _principal(named[name])
         scale = np.abs(np.asarray(named["A"])).max() * length
         if name in ("B", "B_tilde") and np.abs(values).max() < 1e-8 * scale:
-            solver.geometry.plot(params, ax=ax, alpha=0.25, color="0.7")
+            solver.geometry._draw(params, ax=ax, alpha=0.25, color="0.7")
             ax.set_title(f"{name} = 0: no translation-rotation coupling")
             continue
         if name in ("B", "B_tilde"):

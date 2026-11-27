@@ -249,9 +249,21 @@ class OptimizationResult:
     def __init__(self, **fields):
         self.__dict__.update(fields)
 
-    def plot(self, **kwargs):
-        """Plot the optimized shape at its original (unscaled) size."""
-        return self.geometry.plot(self.params, **kwargs)
+    def plot(self, **options):
+        """Overlay the optimized shape on the start (gray), listing what changed.
+
+        Shapes are drawn at their own (unscaled) size. Pass mode="side" for
+        side by side or views="ortho" for projections; see Shape.compare.
+        Without a recorded start, this is show(). Returns the figure.
+        """
+        if getattr(self, "start", None) is None:
+            return self.show(**options)
+        options.setdefault("labels", ("start", "optimized"))
+        return self.geometry.compare(self.start, self.params, **options)
+
+    def show(self, **options):
+        """Show the optimized shape with annotations; see Shape.show."""
+        return self.geometry.show(self.params, **options)
 
     def plot_history(self, ax=None):
         """Plot the objective against iteration and return the axes."""
@@ -273,7 +285,10 @@ class OptimizationResult:
         """
         arrays = {f"quantity_{name}": np.asarray(value)
                   for name, value in self.quantities.items()}
-        np.savez(path, flat=self.flat, history=np.asarray(self.history),
+        start = getattr(self, "start", None)
+        extra = {} if start is None else {
+            "start_flat": np.asarray(self.geometry.flatten(start))}
+        np.savez(path, flat=self.flat, **extra, history=np.asarray(self.history),
                  names=np.asarray(self.names), objective=self.objective,
                  penalty=self.penalty, success=self.success, message=self.message,
                  iterations=self.iterations, solves=self.solves, scale=self.scale,
@@ -291,7 +306,10 @@ class OptimizationResult:
         flat = data["flat"]
         quantities = {key[len("quantity_"):]: data[key] for key in data.files
                       if key.startswith("quantity_")}
+        start = (geometry.unflatten(jnp.asarray(data["start_flat"]))
+                 if "start_flat" in data.files else None)
         return cls(geometry=geometry, params=geometry.unflatten(jnp.asarray(flat)), flat=flat,
+                   start=start,
                    objective=float(data["objective"]), penalty=float(data["penalty"]),
                    history=list(data["history"]), success=bool(data["success"]),
                    message=str(data["message"]), iterations=int(data["iterations"]),
@@ -506,7 +524,7 @@ class StokesOptimizer:
             f"at response_L {self.response_L + 2}")
         return OptimizationResult(
             geometry=geometry, params=geometry.unflatten(jnp.asarray(flat)), flat=flat,
-            objective=value, penalty=extra, history=history, success=bool(result.success),
+            start=geometry.unflatten(jnp.asarray(p0)), objective=value, penalty=extra, history=history, success=bool(result.success),
             message=str(result.message), iterations=int(getattr(result, "nit", 0)),
             solves=self.problem.solves, scipy_result=result, gauge=gauge, names=names,
             symmetry=self.problem.symmetry(flat), response_L=self.response_L,

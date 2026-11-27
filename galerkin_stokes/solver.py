@@ -361,6 +361,8 @@ class StokesObject:
                 raise ValueError("Affine configurations are not supported for composites yet.")
             self.resistance_tensor, self.jacobian = self._multipart.solve(
                 params, jacobian)
+            self._last_solve = (np.asarray(params, dtype=float).tobytes(),
+                                self.resistance_tensor)
             if not jacobian:
                 return self.resistance_tensor
             return self.resistance_tensor, self.jacobian
@@ -377,6 +379,8 @@ class StokesObject:
 
         # D.T C pairs the affine test velocity with the solved force density.
         self.resistance_tensor = rhs.T @ density_coefficients
+        self._last_solve = (None if configuration is not None else (
+            np.asarray(params, dtype=float).tobytes(), self.resistance_tensor))
         self.jacobian = None
         if not jacobian:
             return self.resistance_tensor
@@ -479,14 +483,18 @@ class StokesObject:
         """
         params = self.geometry.parameters(params)
         if self._multipart is not None:
-            return self._multipart.forward(params)
+            state = self._multipart.forward(params)
+            self._last_solve = (np.asarray(params, dtype=float).tobytes(), state["resistance"])
+            return state
         matrix, rhs, target_points = self._assemble(params, None)
         gauge_basis = (np.eye(3) if len(self.response_modes) == 1
                        else self.geometry.gauge(self, params, None, target_points))
         factor = cho_factor(gauge_basis.T @ matrix @ gauge_basis)
         density = gauge_basis @ cho_solve(factor, gauge_basis.T @ rhs)
+        resistance = rhs.T @ density
+        self._last_solve = (np.asarray(params, dtype=float).tobytes(), resistance)
         return {"params": params, "matrix": matrix, "rhs": rhs, "points": target_points,
-                "density": density, "resistance": rhs.T @ density}
+                "density": density, "resistance": resistance}
 
     def adjoint_gradient(self, state, weights):
         """Return sum_ij W_ij dR_ij/dp for each weight matrix, without forming dR/dp.

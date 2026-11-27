@@ -36,7 +36,7 @@ add it to your path:
 
 ```sh
 export PYTHONPATH=/path/to/galerkin_stokes:$PYTHONPATH
-pytest -q   # from the galerkin folder: 92 tests, about 2 minutes
+pytest -q   # from the galerkin folder: 101 tests, about 2 minutes
 ```
 
 Everything a script needs imports from the package itself:
@@ -195,21 +195,63 @@ the parameters, for example to keep a hinge point fixed.
 
 ### Looking at a shape
 
+`show()` draws a shape so you can see what you built before solving
+anything. It takes well under a second plus one `check()`, which is about
+half a second for two rods. It draws the following:
+
+- each part in its own color, with its name
+- the coordinate origin (+) and the volume centroid (dot)
+- the center of reaction (star), if you pass a solver that has already
+  solved these parameters
+- each part's length along its main axis, as a dotted dimension line
+- the translation that places each part, as an arrow from the origin
+- each part's rotation, as an arc around its axis, labeled with the angle
+- the full parameter list on the left, with fixed and previewed values marked
+- the `check()` result in place:
+  - problems as red crosses at their location
+  - the closest points of each pair of parts joined by a dashed line with
+    the gap, red when the parts are within two of the solver's node spacings
+    (where its contact warning starts)
+
 ```python
 import matplotlib
 matplotlib.use("Agg")            # only needed without a display
 
-two_rods.plot()                  # matplotlib; pass backend="pyvista" for an interactive view
-two_rods.plot({"angle": 1.2})    # any parameter values
+two_rods.show()                              # 3D view with annotations
+two_rods.show(views="ortho")                 # front, side and top views plus 3D
+two_rods.show(angle=1.2)                     # preview other values; two_rods is unchanged
+two_rods.show({"rod2.length": 2.5})          # nested names use a dict with dots
+two_rods.show(nodes=True, mesh=True)         # quadrature nodes and mesh edges
+two_rods.show({"separation": [0.3, 0.0, 1.2]})   # overlapping parts are marked in red
+
+pair_solver = StokesObject(geometry=two_rods, response_L=3)
+pair_solver.solve()
+two_rods.show(solver=pair_solver)            # adds the center of reaction
+
+two_rods.compare(None, {"angle": 1.2})                    # second over the first (gray)
+two_rods.compare(None, {"angle": 1.2}, mode="side")       # side by side, same scale
+two_rods.compare(None, {"angle": 1.2}, views="ortho", labels=("before", "after"))
+
 points, faces = two_rods.mesh()  # triangle mesh as arrays
 two_rods.save_stl("two_rods.stl")
+plt.close("all")
 ```
+
+`show()` returns the 3D axes, so you can add to them. With `views="ortho"`
+it returns the figure. `compare()` returns the figure and lists every
+parameter that changed. In a notebook the figure displays as the cell's
+result. `plot()` is another name for `show()`.
+
+Pass `backend="pyvista"` to `show()` or `compare()` for an interactive
+window with proper depth sorting. It returns a pyvista plotter, so call
+`.show()` on it.
 
 ### Checking a shape
 
 `check()` returns a `ShapeCheck`. Its `ok` field is True when the shape passes,
 `problems` lists what failed, and `gaps` gives the minimum distance between
-each pair of parts. It looks for:
+each pair of parts. `locations` and `closest` hold the points that `show()`
+marks. It looks for:
 
 - non-finite points
 - a surface that touches or crosses itself, such as a helix tube that is too
@@ -510,7 +552,8 @@ result.save("two_rods_run.npz")
 loaded = OptimizationResult.load("two_rods_run.npz", two_rods)
 print(loaded.objective == result.objective)
 
-result.plot()            # the optimized shape at its unscaled size
+result.plot()            # optimized shape over the start (gray), listing what changed
+result.show()            # the optimized shape alone, with annotations
 result.plot_history()    # objective against iteration
 two_rods.save_stl("optimized.stl", result.params)   # without params it exports the defaults
 ```
@@ -787,7 +830,8 @@ Methods on every shape:
 | `full(params)`, `flatten(params)`, `unflatten(vector)` | Convert between partial dicts, Params and flat vectors |
 | `check(params=None, raise_error=False)` | Returns a `ShapeCheck` with `ok`, `problems` and `gaps` |
 | `mesh(params=None, resolution=32)` | `(points, faces)` arrays |
-| `plot(params=None, backend="matplotlib")` | Matplotlib or PyVista view |
+| `show(params=None, views="3d", annotate=True, check=True, nodes=False, mesh=False, solver=None, backend="matplotlib", **previews)` | Annotated view, solve-free. `plot` is an alias. |
+| `compare(first, second, mode="overlay", labels=("first", "second"), views="3d")` | Overlay or side by side, with the parameter changes |
 | `save_stl(path, params=None)` | STL export |
 
 Composites also have `parts`, `placements(params)` and `part_geometry(name)`.
@@ -835,7 +879,7 @@ Composites also have `parts`, `placements(params)` and `part_geometry(name)`.
 | `.quantities(params)` | All named quantities |
 | `.check_gradient(params, step=1e-6)` | `(analytic, finite_difference)` along random directions |
 | `.gauge_report(params)` | `(fractions, directions, gauge)` |
-| `OptimizationResult` | `.plot()`, `.plot_history()`, `.save(path)`, `OptimizationResult.load(path, geometry)` |
+| `OptimizationResult` | `.plot()` (compare with the start), `.show()`, `.plot_history()`, `.save(path)`, `OptimizationResult.load(path, geometry)` |
 | `MinGap`, `MaxExtension`, `Roughness`, `Proximal`, `ParameterPenalty` | Penalties. Subclass `Penalty` and define `build(optimizer)` for your own. |
 
 ### Lower level (`galerkin_stokes.problem`, `galerkin_stokes.gauge`)

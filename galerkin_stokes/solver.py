@@ -429,6 +429,49 @@ class StokesObject:
 
         return resistance_tensors(self, params, origin=origin, volume=volume)
 
+    # Plots of the physics; see galerkin_stokes.visualize.
+
+    def flow(self, params=None, *, quadrature_order=None):
+        """Solve once and return a StokesFlow for tractions, velocities and plots.
+
+        The last flow is cached, so the plot methods below reuse one solve
+        for the same parameters.
+        """
+        from .visualize import StokesFlow
+
+        flat = np.asarray(self.geometry.parameters(params), dtype=float)
+        key = (flat.tobytes(), quadrature_order)
+        cached = getattr(self, "_flow_cache", None)
+        if cached is None or cached[0] != key:
+            self._flow_cache = (key, StokesFlow(self, flat, quadrature_order=quadrature_order))
+        return self._flow_cache[1]
+
+    def plot_traction(self, motion="Uz", params=None, **options):
+        """Traction on the surface for a motion such as "Uz" or "Ox"; see StokesFlow."""
+        return self.flow(params).plot_traction(motion, **options)
+
+    def plot_flow(self, motion="Uz", params=None, **options):
+        """Velocity slice with streamlines for a motion; see StokesFlow.plot_flow."""
+        return self.flow(params).plot_flow(motion, **options)
+
+    def plot_resistance(self, params=None, **options):
+        """Heatmap of the 11x11 resistance with its Kim-Karrila blocks labeled."""
+        from .visualize import plot_resistance
+
+        return plot_resistance(self, params, **options)
+
+    def plot_principal_axes(self, params=None, tensors=("A", "B", "C"), **options):
+        """Principal axes of A and C, and the screw axes of B, drawn on the shape."""
+        from .visualize import plot_principal_axes
+
+        return plot_principal_axes(self, params, tensors, **options)
+
+    def plot_third_rank(self, name="G", params=None, **options):
+        """Glyph, vector, deviator and septor parts of G, H, G_tilde or H_tilde."""
+        from .visualize import plot_third_rank
+
+        return plot_third_rank(self, name, params, **options)
+
     def forward(self, params=None):
         """Solve once and keep what adjoint_gradient needs. Returns a state dict.
 

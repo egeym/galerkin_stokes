@@ -6,7 +6,7 @@ it works and the math behind it.
 Every code block runs as written. They build on each other, so run them in
 order in one Python session or paste them into one script. The resolutions
 and iteration counts are kept small so the whole guide runs in a few
-minutes. Raise them for real work (see [Troubleshooting](#7-troubleshooting)).
+minutes. Raise them for real work (see [Troubleshooting](#8-troubleshooting)).
 
 Contents
 
@@ -16,8 +16,9 @@ Contents
 4. [Solving and reading tensors](#4-solving-and-reading-tensors)
 5. [Writing objectives](#5-writing-objectives)
 6. [Optimizing](#6-optimizing)
-7. [Troubleshooting](#7-troubleshooting)
-8. [API reference](#8-api-reference)
+7. [Plotting the physics](#7-plotting-the-physics)
+8. [Troubleshooting](#8-troubleshooting)
+9. [API reference](#9-api-reference)
 
 ---
 
@@ -35,7 +36,7 @@ add it to your path:
 
 ```sh
 export PYTHONPATH=/path/to/galerkin_stokes:$PYTHONPATH
-pytest -q   # from the galerkin folder: 81 tests, about 2 minutes
+pytest -q   # from the galerkin folder: 92 tests, about 2 minutes
 ```
 
 Everything a script needs imports from the package itself:
@@ -47,7 +48,9 @@ from galerkin_stokes import (
     StokesObject, StokesOptimizer, OptimizationResult,
     MinGap, MaxExtension, Roughness, Proximal, ParameterPenalty,
     covariant, contract, trace, norm, det, eigenvalues, DELTA, EPS,
+    irreducible_parts, plot_glyph,
 )
+import matplotlib.pyplot as plt
 ```
 
 Importing the shapes or the optimizer turns on JAX 64-bit floats. The rest of
@@ -533,7 +536,161 @@ iteration.
 
 ---
 
-## 7. Troubleshooting
+## 7. Plotting the physics
+
+Every plot comes from one solve. `solver.flow(params)` solves once and returns
+a `StokesFlow`. The solver's `plot_*` methods make one for you and cache it,
+so several plots of the same shape cost one solve.
+
+All plots use matplotlib and return the axes or figure, so you can add to
+them or call `savefig`. The 3D surface plots (traction and glyphs) also take
+`backend="pyvista"`, which gives an interactive view with proper depth
+sorting. Use it for shapes like helices, where matplotlib's 3D drawing hides
+arrows behind the surface.
+
+### Motions
+
+A motion is the body's velocity in fluid at rest. Name it with `"Ux"`,
+`"Uy"`, `"Uz"` (translation), `"Ox"`, `"Oy"`, `"Oz"` (rotation about the
+coordinate origin), or `"E1"` to `"E5"` (the five orthonormal strain modes).
+You can also give a dict with any of `"U"`, `"Omega"` and `"E"` (a symmetric
+trace-free 3×3 rate of strain), an index from 0 to 10, or an 11-vector of
+mode weights.
+
+For a body held still in an ambient flow, the disturbance is minus the flow
+of the matching motion.
+
+### Surface traction
+
+```python
+rod_solver = StokesObject(geometry=Rod(4.0, 0.4), response_L=4)
+
+rod_solver.plot_traction("Uz")                          # color map of |t|
+rod_solver.plot_traction("Ox", style="arrows")          # traction vectors
+rod_solver.plot_traction("Ux", style="both", component="normal")
+```
+
+`component` is `"magnitude"`, `"normal"` (t·n), `"tangential"`, `"x"`, `"y"`
+or `"z"`. Signed components use a diverging color map centered on zero.
+
+The traction is σ·n, the force per area the fluid exerts on the body, with n
+pointing out and the pressure vanishing at infinity. It integrates to the
+hydrodynamic force, `F = -A·U` in Kim–Karrila's convention. To get the
+numbers instead of a plot:
+
+```python
+flow = rod_solver.flow()
+data = flow.traction("Uz", resolution=24)   # points, faces, traction, normals, ...
+force, torque = flow.force("Uz")            # equals -R[:6, 2]
+print(force, -rod_solver.solve()[:3, 2])
+```
+
+### Flow fields
+
+```python
+rod_solver.plot_flow("Ux", plane="xz")                      # speed and streamlines
+rod_solver.plot_flow("Ox", plane="yz", color="pressure")    # pressure instead of speed
+rod_solver.plot_flow("Uz", plane="xz", frame="body")        # as seen riding on the body
+rod_solver.plot_flow("E1", plane="xy", offset=0.5, extent=(-3, 3), n=60)
+```
+
+`plane` is `"xy"`, `"xz"` or `"yz"`, at `offset` along the third axis. The
+body's cross-section is outlined and its interior is masked. To get values
+instead of a plot:
+
+```python
+points = np.array([[0.0, 0.0, 3.0], [1.0, 0.0, 0.0]])
+print(flow.velocity(points, "Uz"))   # inside the body this is the body's own motion
+print(flow.pressure(points, "Uz"))
+print(flow.inside(points))
+```
+
+The velocity is the single-layer integral of the traction, evaluated with a
+quadrature finer than the solver's. That rule is exact to rounding error
+away from the body. Within a couple of node spacings of the surface it would
+lose accuracy, so the following happens there:
+
+- An even finer rule is used.
+- In the last third of a spacing, the velocity is interpolated to the exact
+  wall velocity.
+
+On a sphere the error is about 1e-14 one spacing away and about 1e-3 at the
+wall. Pressure is masked in that last layer.
+
+### Resistance structure
+
+```python
+rod_solver.plot_resistance()                  # heatmap of the 11x11 matrix
+rod_solver.plot_resistance(rigid_only=True)   # just A, B, B~ and C, with values
+rod_solver.plot_principal_axes()              # A, B and C axes drawn on the shape
+pair = StokesObject(geometry=two_rods, response_L=3)
+pair.plot_principal_axes(tensors=("B",))      # screw axes of a chiral pair
+```
+
+The heatmap labels each Kim–Karrila block. By default it is made
+dimensionless by the equal-volume radius a, so blocks with different units
+share one color scale.
+
+The principal-axes plot draws each tensor's eigenvectors through the center
+of reaction, with lengths proportional to the eigenvalues:
+
+- **A and C:** the directions of least and most translational and rotational
+  drag.
+- **B:** symmetric about the center of reaction. Its eigenvectors are screw
+  axes, where rotating about the axis pushes the body along it. Red marks a
+  positive eigenvalue and blue a negative one. An achiral body has B = 0, and
+  the panel says so.
+
+### Third-rank couplings G and H
+
+G (stresslet from translation) and H (stresslet from rotation) are
+third-rank, symmetric and trace-free in their first two indices. That
+15-dimensional space splits under rotation into three parts:
+
+| Part | Dimension | Definition |
+|---|---|---|
+| vector | 3 | `v_i = T_ijj` |
+| deviator | 5 | symmetric part of `ε_ljk T_ijk` |
+| septor | 7 | the fully symmetric trace-free part |
+
+The three parts are orthogonal, so their squared norms add up to `|T|²`.
+Their norms are rotation invariant and can go straight into an objective.
+
+```python
+pair.plot_third_rank("G")        # glyph, vector and deviator axes, share of each part
+pair.plot_third_rank("H_tilde")  # tilde blocks are reordered to put the pair first
+
+parts = irreducible_parts(pair.tensors()["G"])
+print(parts["norms"])            # vector, deviator, septor and total Frobenius norms
+print(parts["vector"], parts["deviator"])
+```
+
+The glyph is the surface r(n) = |f(n)| n with f(n) = T_ijk n_i n_j n_k. For G
+this is the normal stresslet along n caused by translating along n. Only the
+vector and septor parts show in the glyph, so the middle panel draws the
+deviator's principal axes separately. A deviator is a pseudotensor when T is
+a true tensor (G), and a true tensor when T is a pseudotensor (H).
+
+`plot_glyph(tensor)` draws the same kind of glyph for any tensor of rank 1 to 4:
+
+```python
+plot_glyph(rod_solver.tensors()["A"], title="A: n . A . n")
+plt.close("all")
+```
+
+### Plotting an optimized shape
+
+Pass the result's parameters. The optimizer's own solver is `opt.solver`:
+
+```python
+opt.solver.plot_flow("Uz", result.params, plane="yz")
+opt.solver.plot_principal_axes(result.params, tensors=("B",))
+plt.close("all")
+```
+
+---
+
+## 8. Troubleshooting
 
 ### Is the result accurate?
 
@@ -605,7 +762,7 @@ Trust a result when all of these hold:
 
 ---
 
-## 8. API reference
+## 9. API reference
 
 ### Shapes (`galerkin_stokes.shapes`)
 
@@ -643,6 +800,20 @@ Composites also have `parts`, `placements(params)` and `part_geometry(name)`.
 | `.solve(params=None, jacobian=False)` | `R`, or `(R, dR)` |
 | `.tensors(params=None, origin="reaction", volume=None)` | Named tensors, as objectives see them |
 | `.forward(params)`, `.adjoint_gradient(state, weights)` | Low-level adjoint, for Σ W_ij dR_ij/dp without the full Jacobian |
+
+### Plots (`galerkin_stokes.visualize`)
+
+| Name | Does |
+|---|---|
+| `solver.flow(params=None)` | Solve once and return a `StokesFlow`, cached per parameters |
+| `solver.plot_traction(motion, params, style="color", component="magnitude", backend="matplotlib")` | Traction on the surface |
+| `solver.plot_flow(motion, params, plane="xz", offset=0, extent=None, n=80, color="speed", frame="lab")` | Velocity slice with streamlines |
+| `solver.plot_resistance(params, dimensionless=True, rigid_only=False)` | Block heatmap |
+| `solver.plot_principal_axes(params, tensors=("A", "B", "C"))` | Principal and screw axes on the shape |
+| `solver.plot_third_rank(name="G", params)` | Glyph, irreducible parts and their shares |
+| `StokesFlow.traction(motion)`, `.force(motion)`, `.velocity(points, motion)`, `.pressure(points, motion)`, `.inside(points)` | The numbers behind the plots |
+| `irreducible_parts(T)` | Vector, deviator and septor parts of G or H, with norms |
+| `plot_glyph(tensor, backend="matplotlib")` | Directional glyph of a tensor of rank 1 to 4 |
 
 ### Objectives (`galerkin_stokes.invariants`)
 

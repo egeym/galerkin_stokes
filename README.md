@@ -26,7 +26,7 @@ them.
 
 ```sh
 python -m pip install numpy scipy jax numba matplotlib   # numba and matplotlib are optional
-pytest -q                                                # 81 tests, about 2 minutes
+pytest -q                                                # 92 tests, about 2 minutes
 ```
 
 `galerkin_stokes` itself needs only NumPy and SciPy. The shapes, optimizer,
@@ -121,6 +121,21 @@ an error, the message names the function and the shapes of its arguments.
 Objectives can also be plain JAX functions, such as `lambda A: A[0, 0]`. Their
 symmetry is then checked numerically instead of being guaranteed (see
 [Invariant objectives](#invariant-objectives)).
+
+### Plotting the physics
+
+```python
+solver = StokesObject(geometry=two_rods, response_L=4)
+solver.plot_traction("Uz")                     # traction on the surface, color or arrows
+solver.plot_flow("Ox", plane="yz")             # velocity slice with streamlines
+solver.plot_resistance()                       # 11x11 heatmap with labeled blocks
+solver.plot_principal_axes()                   # A and C axes, B screw axes
+solver.plot_third_rank("G")                    # vector, deviator and septor parts of G
+```
+
+Every plot reuses one cached solve, `solver.flow()`. That also gives the
+numbers behind the plots: `traction`, `force`, `velocity`, `pressure` and
+`inside`. See the [user's guide](USER_GUIDE.md#7-plotting-the-physics).
 
 ---
 
@@ -323,6 +338,25 @@ The other controls are:
 - **Near contact:** composites warn when parts come within two node spacings of
   each other.
 
+### 11. Tractions and flow fields
+
+The solved density q(ω) is force per unit solid angle of the reference
+sphere, so the jump in traction is q / J, with J the area element. The
+single layer of J n vanishes outside, so q carries a free multiple of J n.
+That multiple only changes the constant pressure p_in inside the body.
+`StokesFlow` evaluates p_in at a point deep inside each part, using the
+single-layer pressure p = (1/4π) ∫ r·q / r³. The traction on the body is
+then t = −q/J − p_in n. This matches the exterior flow with the pressure
+vanishing at infinity. On a sphere it reproduces −(3μ/2a) U and −3μ Ω × n
+to 1e-9, and on any shape it integrates to −R[:6] exactly.
+
+Velocities are u(x) = (1/8πμ) ∫ G(x − y) q dΩ on a product rule about four
+times the density degree. Inside the body, u is the affine motion. Near the
+surface the rule is refined, and in the last layer u is interpolated to the
+wall velocity. Points are classified as inside or outside by their winding
+number, or by the side of the nearest node's tangent plane when they are
+close to the surface.
+
 ---
 
 ## Performance tips
@@ -381,6 +415,8 @@ galerkin_stokes/
   invariants.py    Covariant wrappers, contract/norm/trace/det/eigenvalues
   gauge.py         radial rotation generators, parity, relabelling detection
   optimizer.py     StokesOptimizer, penalties, automatic gauge detection
+  visualize.py     StokesFlow (traction, velocity, pressure), physics plots,
+                   irreducible parts of G and H
   kernels.py       optional Numba kernels
   memory.py        free-memory probing for cache sizing
 ```

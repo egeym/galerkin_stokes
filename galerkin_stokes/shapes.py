@@ -195,6 +195,8 @@ class Shape:
             _set(shape.defaults, path, jnp.asarray(value, dtype=float))
         shape.fixed = self.fixed | set(paths) | set(values)
         shape._layout()
+        if values:
+            shape.validate()
         return shape
 
     def free_all(self):
@@ -209,6 +211,25 @@ class Shape:
         shape.__dict__.update(self.__dict__)
         shape.defaults = _copy(self.defaults)
         return shape
+
+    # Validity.
+
+    def conditions(self, p):
+        """[(description, margin)] for full Params p; valid when every margin > 0."""
+        return []
+
+    def validity(self, params=None):
+        """[(description, margin)] at params, as floats. Every margin must be positive."""
+        return [(text, float(margin)) for text, margin in self.conditions(self.full(params))]
+
+    def validate(self, params=None):
+        """Raise ValueError naming every condition params violate; return the full Params."""
+        full = self.full(params)
+        broken = [text for text, margin in self.validity(full) if not margin > 0]
+        if broken:
+            raise ValueError(f"{self.name} is impossible with these parameters: "
+                             + "; ".join(broken) + ".")
+        return full
 
     # Building assemblies; see galerkin_stokes.assembly.
 
@@ -225,6 +246,8 @@ class Shape:
         """A copy rotated about axis ("x", "y", "z" or a vector) through the origin."""
         from .assembly import Op, axis_vector
 
+        if isinstance(angle, str):
+            raise ValueError(f"rotated(axis, angle) takes the axis first; got angle {angle!r}.")
         return self._assembly()._derive(
             [Op("rotate", "angle", axis=axis_vector(axis), angle=angle)])
 
@@ -355,9 +378,10 @@ class Shape:
         """
         directions, faces = _sphere_mesh(resolution)
         full = self.full(params)
+        broken = [text for text, margin in self.validity(full) if not margin > 0]
         parts = {name: np.asarray(points) for name, points in
                  self.part_points(jnp.asarray(directions), full).items()}
-        problems, gaps = [], {}
+        problems, gaps = [f"{self.name}: impossible, {text}." for text in broken], {}
         meshes, locations, closest = {}, [], {}
         for name, points in parts.items():
             if not np.all(np.isfinite(points)):
@@ -451,6 +475,12 @@ class Shape:
         if show_labels:
             options["mesh"] = True
         return self.show(params, **options)
+
+    def interact(self, params=None, **options):
+        """Notebook sliders for the free parameters, redrawing show(); see interactive.py."""
+        from .interactive import interact
+
+        return interact(self, params, **options)
 
     def compare(self, first=None, second=None, **options):
         """Overlay (or mode="side") two parameter sets, listing what changed.
@@ -648,13 +678,37 @@ class Surface(Shape, Geometry):
 
     supports_jacobian = True
 
-    def __init__(self, fn, params, *, degree=4, name=None):
+    def __init__(self, fn, params, *, degree=4, name=None, conditions=None, validate=True,
+                 dimensions=None):
         if not callable(fn):
             raise TypeError("fn must be callable as fn(directions, params).")
         Shape.__init__(self, params, name)
         self.fn = fn
         self.degree = int(degree)
+        self._conditions = conditions
+        self._dimensions = dimensions
         self._compile()
+        if validate:
+            self.validate()
+            if conditions is None:
+                # A custom surface has no formulas, so check its mesh once.
+                self.check(resolution=12, raise_error=True)
+
+    def conditions(self, p):
+        """[(description, margin)] for full Params p; the shape is valid when every margin > 0.
+
+        Margins are JAX expressions, so the optimizer can use them as
+        constraints. Pass conditions= to Surface to add your own.
+        """
+        return list(self._conditions(p)) if self._conditions else []
+
+    def dimensions(self, p):
+        """[(parameter path, start, end)] in the shape's own frame, for show().
+
+        Each is drawn as a dimension line; end None means a label at start.
+        Pass dimensions= to Surface to add your own.
+        """
+        return list(self._dimensions(p)) if self._dimensions else []
 
     def _layout(self):
         Shape._layout(self)
@@ -697,14 +751,26 @@ class Sphere(Surface):
     """Sphere of the given radius centred at the origin."""
 
     def __init__(self, radius=1.0, *, name=None):
-        super().__init__(lambda d, p: p.radius * d, {"radius": radius}, degree=1, name=name)
+        super().__init__(lambda d, p: p.radius * d, {"radius": radius}, degree=1, name=name,
+                         conditions=lambda p: [("radius > 0", p.radius)],
+                         dimensions=lambda p: [("radius", np.zeros(3),
+                                                np.array([float(p.radius), 0, 0]))])
 
 
 class Ellipsoid(Surface):
     """Ellipsoid with semi-axes along x, y and z."""
 
     def __init__(self, axes=(1.0, 1.0, 1.0), *, name=None):
-        super().__init__(lambda d, p: p.axes * d, {"axes": axes}, degree=2, name=name)
+        if np.shape(axes) != (3,):
+            raise ValueError("An ellipsoid has three semi-axes.")
+        super().__init__(lambda d, p: p.axes * d, {"axes": axes}, degree=2, name=name,
+                         conditions=lambda p: [("every semi-axis > 0", jnp.min(p.axes))],
+                         dimensions=lambda p: [("axes", np.zeros(3),
+                                                np.array([float(p.axes[0]), 0, 0])),
+                                               ("axes", np.zeros(3),
+                                                np.array([0, float(p.axes[1]), 0])),
+                                               ("axes", np.zeros(3),
+                                                np.array([0, 0, float(p.axes[2])]))])
 
 
 def _rod_profile(u, m):
@@ -721,6 +787,12 @@ def _auto_m(length, radius):
     return max(2, int(round(float(length) / (2 * float(radius)))))
 
 
+def _rod_dimensions(p):
+    L, r = float(p.length), float(p.radius)
+    return [("length", np.array([1.8 * r, 0, -L / 2]), np.array([1.8 * r, 0, L / 2])),
+            ("radius", np.zeros(3), np.array([r, 0, 0]))]
+
+
 class Rod(Surface):
     """Smooth rod along z with the given tip-to-tip length and radius.
 
@@ -731,6 +803,9 @@ class Rod(Surface):
     """
 
     def __init__(self, length=4.0, radius=0.5, *, m="auto", name=None):
+        if float(length) <= 0 or float(radius) <= 0:
+            raise ValueError(f"A rod needs length > 0 and radius > 0, got length {float(length):g}"
+                             f" and radius {float(radius):g}.")
         m = _auto_m(length, radius) if m == "auto" else int(m)
         if m < 1:
             raise ValueError("m must be a positive integer.")
@@ -742,7 +817,49 @@ class Rod(Surface):
                              axis=1)
 
         super().__init__(fn, {"length": length, "radius": radius},
-                         degree=min(2 * m + 2, MAX_DEGREE_HINT), name=name)
+                         degree=min(2 * m + 2, MAX_DEGREE_HINT), name=name,
+                         conditions=lambda p: [("length > 0", p.length),
+                                               ("radius > 0", p.radius)],
+                         dimensions=_rod_dimensions)
+
+
+def _fibonacci(count):
+    k = np.arange(count) + 0.5
+    z = 1 - 2 * k / count
+    phi = np.pi * (1 + 5**0.5) * k
+    r = np.sqrt(1 - z**2)
+    return np.vstack([np.stack([r * np.cos(phi), r * np.sin(phi), z], 1), np.eye(3), -np.eye(3)])
+
+
+_HELIX_OFFSETS = jnp.linspace(-jnp.pi, jnp.pi, 129)
+
+
+def _helix_conditions(p):
+    """The tube must stay inside its centerline's curvature and clear the next turn."""
+    b = p.pitch / (2 * jnp.pi)
+    curvature_radius = (p.helix_radius**2 + b**2) / p.helix_radius
+    # Closest approach between centerline points one turn apart.
+    step = 2 * jnp.pi + _HELIX_OFFSETS
+    apart = jnp.sqrt(2 * p.helix_radius**2 * (1 - jnp.cos(_HELIX_OFFSETS)) + (b * step) ** 2)
+    clearance = 1 - 2 * p.tube_radius / jnp.min(apart)
+    return [("helix_radius > 0", p.helix_radius), ("pitch > 0", p.pitch),
+            ("turns > 0", p.turns), ("tube_radius > 0", p.tube_radius),
+            ("tube_radius < centerline radius of curvature",
+             1 - p.tube_radius / curvature_radius),
+            ("tube clears the next turn (tube_radius < half the turn spacing)",
+             jnp.where(p.turns > 1, clearance, 1.0))]
+
+
+def _helix_dimensions(p):
+    R, pitch, tube = float(p.helix_radius), float(p.pitch), float(p.tube_radius)
+    turns = float(p.turns)
+    out = [("helix_radius", np.zeros(3), np.array([R, 0, 0])),
+           ("tube_radius", np.array([R, 0, 0]), np.array([R + tube, 0, 0])),
+           ("turns", np.array([0, 0, pitch * turns / 2 + 2 * tube]), None)]
+    if turns >= 1:
+        x = R + 2.5 * tube
+        out.append(("pitch", np.array([x, 0, 0]), np.array([x, 0, pitch])))
+    return out
 
 
 class Helix(Surface):
@@ -760,6 +877,8 @@ class Helix(Surface):
                  handedness=1, m="auto", name=None):
         if handedness not in (1, -1):
             raise ValueError("handedness must be +1 or -1.")
+        if min(float(helix_radius), float(pitch), float(turns), float(tube_radius)) <= 0:
+            raise ValueError("A helix needs helix_radius, pitch, turns and tube_radius > 0.")
         arc = float(turns) * math.hypot(2 * math.pi * float(helix_radius), float(pitch))
         m = _auto_m(arc, tube_radius) if m == "auto" else int(m)
         self.m, self.handedness = m, handedness
@@ -780,7 +899,8 @@ class Helix(Surface):
 
         super().__init__(fn, {"helix_radius": helix_radius, "pitch": pitch, "turns": turns,
                               "tube_radius": tube_radius},
-                         degree=min(2 * m + 2, MAX_DEGREE_HINT), name=name)
+                         degree=min(2 * m + 2, MAX_DEGREE_HINT), name=name,
+                         conditions=_helix_conditions, dimensions=_helix_dimensions)
 
 
 class RadialHarmonic(Surface):
@@ -795,9 +915,15 @@ class RadialHarmonic(Surface):
         if coefficients is None:
             coefficients = np.zeros(len(self.shape_modes))
         modes = self.shape_modes
+        samples = _fibonacci(600)
+        basis = jnp.asarray(harmonics(samples, modes))
         super().__init__(
             lambda d, p: (p.radius + harmonics(d, modes, xp=jnp) @ p.coefficients)[:, None] * d,
-            {"radius": radius, "coefficients": coefficients}, degree=shape_L, name=name)
+            {"radius": radius, "coefficients": coefficients}, degree=shape_L, name=name,
+            conditions=lambda p: [("radius(direction) > 0 everywhere",
+                                   jnp.min(p.radius + basis @ p.coefficients) / p.radius)],
+            dimensions=lambda p: [("radius", np.zeros(3), np.array([float(p.radius), 0, 0])),
+                                  ("coefficients", np.array([0, 0, float(p.radius)]), None)])
 
 
 # ---------------------------------------------------------------- rigid aggregates
@@ -981,6 +1107,16 @@ class Composite(Shape, Geometry):
     def _param_paths(self):
         return set(self._paths.values())
 
+    def conditions(self, p):
+        """Every part's conditions, at its placed parameters, prefixed by its name."""
+        context = self._context(p)
+        out = []
+        for entry in self._entries:
+            values = self._part_params(entry, p, context)
+            out += [(f"{entry.name}: {text}", margin)
+                    for text, margin in entry.surface.conditions(values)]
+        return out
+
     def _derive(self, ops=(), parity=0):
         """A new assembly with ops appended to every part's placement."""
         new = object.__new__(Composite)
@@ -1005,7 +1141,8 @@ class Composite(Shape, Geometry):
         if name not in self.parts:
             raise KeyError(f"No part {name!r}. Parts are {list(self.parts)}.")
         view = Surface(lambda d, p: self.part_points(d, p, only=name)[name], self.defaults,
-                       degree=self.parts[name].degree, name=f"{self.name}.{name}")
+                       degree=self.parts[name].degree, name=f"{self.name}.{name}",
+                       validate=False)
         view.fixed = self.fixed
         view._layout()
         return view

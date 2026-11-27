@@ -96,8 +96,9 @@ def test_composite_placement_names_and_plot(tmp_path):
 def test_check_finds_self_intersection_and_overlap():
     assert Rod(4.0, 0.3).check() and Helix(1.0, 2.0, 2.0, 0.2).check()
     assert Rod(20.0, 0.1).check()
-    report = Helix(1.0, 0.5, 2.0, 0.4).check()
-    assert not report and "passes through itself" in report.problems[0]
+    report = Helix(1.0, 2.0, 2.0, 0.2).check({"pitch": 0.5, "tube_radius": 0.4})
+    assert not report and "impossible" in report.problems[0]
+    assert any("passes through itself" in text for text in report.problems)
     pair = Composite({"a": Sphere(1.0), "b": Sphere(1.0)}, params={"d": [0.0, 0.0, 2.5]},
                      place=lambda p: {"b": (jnp.eye(3), p.d)})
     assert pair.check() and np.isclose(pair.check().gaps[("a", "b")], 0.5, atol=0.01)

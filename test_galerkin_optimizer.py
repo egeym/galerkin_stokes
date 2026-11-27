@@ -11,7 +11,7 @@ from galerkin_stokes.invariants import covariant, trace  # noqa: E402
 from galerkin_stokes.problem import center_of_reaction, shift_origin  # noqa: E402
 from galerkin_stokes.optimizer import (  # noqa: E402
     MaxExtension, MinGap, Proximal, StokesOptimizer)
-from galerkin_stokes.shapes import Composite, Ellipsoid, Helix, Rod, Surface, rotation  # noqa: E402
+from galerkin_stokes.shapes import Composite, Ellipsoid, Helix, Rod, Sphere, Surface, rotation  # noqa: E402,E501
 
 FAST = dict(source_cache_bytes=0, use_numba=False)
 DRAG = covariant(lambda A: trace(A))
@@ -132,9 +132,11 @@ def test_objective_errors_name_the_function_and_its_arguments():
 
 
 def test_run_rejects_invalid_shapes_before_solving():
-    with pytest.raises(ValueError, match="passes through itself"):
-        StokesOptimizer(Helix(1.0, 0.5, 2.0, 0.4), DRAG, response_L=2,
-                        solver_options=FAST).run(maxiter=1)
+    with pytest.raises(ValueError, match="impossible"):      # caught when it is built
+        Helix(1.0, 0.5, 2.0, 0.4)
+    pair = Sphere(1.0).named("a") + Sphere(1.0).named("b").moved([0.0, 0.0, 1.5])
+    with pytest.raises(ValueError, match="overlap"):
+        StokesOptimizer(pair, DRAG, response_L=2, solver_options=FAST).run(maxiter=1)
 
 
 def test_result_save_load_and_history_plot(tmp_path):

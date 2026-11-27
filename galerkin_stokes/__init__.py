@@ -47,6 +47,7 @@ _LAZY = {
     "problem": ("ResistanceProblem",),
     "visualize": ("StokesFlow", "irreducible_parts", "plot_glyph"),
     "assembly": ("Param", "array", "chain", "mirror", "ring"),
+    "interactive": ("interact",),
 }
 _LAZY_NAMES = {name: module for module, names in _LAZY.items() for name in names}
 

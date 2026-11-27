@@ -146,6 +146,34 @@ print(rod.unflatten(flat))
 Vector parameters, such as an ellipsoid's `axes`, appear in `free_names` as
 `axes[0]`, `axes[1]` and `axes[2]`.
 
+### Impossible shapes
+
+Every shape knows when its parameters describe something that cannot
+exist, and raises a `ValueError` that names the broken condition instead of
+failing silently later:
+
+| Shape | Conditions |
+|---|---|
+| `Sphere` | `radius > 0` |
+| `Ellipsoid` | every semi-axis `> 0` |
+| `Rod` | `length > 0`, `radius > 0` |
+| `Helix` | all sizes `> 0`; `tube_radius` below the centerline's radius of curvature `(r² + b²)/r`; with more than one turn, the tube clears the next turn |
+| `RadialHarmonic` | the radius stays positive in every direction |
+| `Composite` | every part's conditions, prefixed with the part name |
+
+```python
+try:
+    Helix(helix_radius=0.5, pitch=0.5, turns=2, tube_radius=0.4)
+except ValueError as error:
+    print(error)   # Helix is impossible with these parameters: tube clears the next turn ...
+```
+
+The conditions are checked again whenever values change: in `fix(...)`,
+`solve()`, `flow()`, `check()` (as problems) and `show()`. The optimizer
+keeps them as inequality constraints, so it never steps into an impossible
+shape. `shape.validity(params)` lists each condition with its margin
+(positive means satisfied) and `shape.validate(params)` raises if any fails.
+
 ### Your own surface
 
 A `Surface` is a JAX function `fn(d, p)`. It takes unit directions `d` of
@@ -160,6 +188,14 @@ peanut = Surface(
 )
 print(peanut.check())
 ```
+
+A custom surface without conditions is checked once with `check()` when you
+build it, so a surface that crosses itself raises right away. Pass
+`conditions=lambda p: [("text", margin), ...]` with JAX margins that are
+positive when the shape is possible; they are then checked like the
+built-in ones and become optimizer constraints. `dimensions=lambda p:
+[(name, start, end), ...]` adds dimension lines to `show()` (`end=None`
+places a label at `start`).
 
 The rules for `fn`:
 
@@ -291,10 +327,18 @@ half a second for two rods. It draws the following:
 - the coordinate origin (+) and the volume centroid (dot)
 - the center of reaction (star), if you pass a solver that has already
   solved these parameters
-- each part's length along its main axis, as a dotted dimension line
-- the translation that places each part, as an arrow from the origin
-- each part's rotation, as an arc around its axis, labeled with the angle
-- the full parameter list on the left, with fixed and previewed values marked
+- each free size as a |—| dimension line with end ticks, labeled
+  `name = value` (a rod's length and radius, a helix's radius, pitch and
+  tube radius, ...)
+- each free translation (a `moved(...)` with a `Param`) as a |—| line from
+  where the part was to where it is
+- each free rotation (a `rotated(...)` with a `Param`) as a gimbal-like
+  round arrow about its axis, labeled with the angle in degrees
+- the free parameters on the left, with previewed values marked
+
+Fixed parameters are left out to reduce clutter; the list says how many are
+hidden. `show(all_params=True)` draws and lists them all. For assemblies
+with more than three parts, identical parts are dimensioned once.
 - the `check()` result in place:
   - problems as red crosses at their location
   - the closest points of each pair of parts joined by a dashed line with
@@ -330,9 +374,50 @@ it returns the figure. `compare()` returns the figure and lists every
 parameter that changed. In a notebook the figure displays as the cell's
 result. `plot()` is another name for `show()`.
 
-Pass `backend="pyvista"` to `show()` or `compare()` for an interactive
-window with proper depth sorting. It returns a pyvista plotter, so call
-`.show()` on it.
+### Rotating, panning and zooming
+
+Every 3D view from `show()`, `compare()` and `interact()` is a matplotlib 3D
+axes, and you can drag it whenever the matplotlib backend is interactive:
+
+| Where | How |
+|---|---|
+| A Python script or IPython terminal | Works as is: a window opens. Drag to rotate, right-drag to zoom, middle-drag (or shift-drag) to pan. |
+| Jupyter / VS Code notebooks | `pip install ipympl`, restart the kernel, and run `%matplotlib widget` once. Drag to rotate, scroll to zoom, use the toolbar's pan button. |
+| Jupyter, static inline figures | The default inline backend draws pictures. `show()` prints a one-line hint about the above, once per session. |
+
+`backend="pyvista"` in `show()` or `compare()` gives a VTK view with proper
+depth sorting. It returns a pyvista plotter, so call `.show()` on it. In a
+script it opens a window; in Jupyter it is interactive when trame is
+installed (`pip install "pyvista[jupyter]"`).
+
+The default stays matplotlib because it renders everywhere, including in a
+saved notebook on GitHub; `%matplotlib widget` makes it interactive without
+changing your code.
+
+### Sliders: interact()
+
+In a notebook, `interact()` puts a slider next to the view for every free
+parameter and redraws `show()` as you move them (needs `ipywidgets`):
+
+```python
+%matplotlib widget                    # optional: rotate the view between moves
+two_rods.interact()                    # one slider per free_names entry
+two_rods.interact(bounds={"angle": (0, 3.14)}, check=False)   # faster redraws
+```
+
+- Without `bounds`, a size runs from a tenth of its value to twice it, and a
+  parameter whose name contains angle, tilt, phase, ... runs over ±π. The
+  `bounds` dict has the same form as `StokesOptimizer`'s.
+- A move that would make the body impossible is refused: the slider snaps
+  back to the last valid value, and the broken condition is shown under the
+  sliders.
+- Other keywords go to `show()`, for example `all_params=True` or
+  `check=False`.
+- The returned object has `sliders`, `values` (the current flat vector) and
+  `set(name, value)`, which returns False when it refuses.
+
+Dragging handles on the body itself is not implemented; the sliders do
+that job.
 
 ### Checking a shape
 
@@ -346,13 +431,14 @@ marks. It looks for:
   thick
 - composite parts that overlap
 
-`StokesOptimizer.run()` calls it with `raise_error=True` before the first
-solve.
+It also reports any broken validity condition (see "Impossible shapes")
+as a problem. `StokesOptimizer.run()` calls it with `raise_error=True`
+before the first solve.
 
 ```python
-fat = Helix(helix_radius=0.5, pitch=0.5, turns=2, tube_radius=0.4)
-result = fat.check()
-print(result.ok, result.problems)
+helix = Helix(helix_radius=1.0, pitch=2.0, turns=2, tube_radius=0.2)
+result = helix.check({"helix_radius": 0.5, "pitch": 0.5, "tube_radius": 0.4})
+print(result.ok, result.problems)   # impossible values are diagnosed, not raised
 ```
 
 ---
@@ -572,6 +658,10 @@ one has a `weight`.
 **Constraints** are pairs `(function, "eq")` or `(function, "ineq")`. Each
 function takes the same quantity names as an objective. `"eq"` means it
 equals zero, and `"ineq"` means it is at least zero.
+
+The shape's own validity conditions are added as inequality constraints
+automatically, so the optimizer cannot step into an impossible shape; the
+log says how many it kept.
 
 ```python
 @covariant
@@ -873,6 +963,8 @@ Trust a result when all of these hold:
 | `Indices [...] do not appear exactly twice` | A `contract` signature leaves an index free. Every letter must appear twice. |
 | `... raised TypeError ... as Covariant wrappers` | A covariant objective indexed a tensor or called NumPy on it. Use `contract`, `trace`, `norm`, `det` or `eigenvalues`. |
 | `... must return a scalar` | The objective returned an array. |
+| `... is impossible with these parameters: ...` | The values break a shape's validity condition (see "Impossible shapes"). The message names the condition. |
+| `rotated(axis, angle) takes the axis first` | Write `rotated("x", angle)`. |
 | `Unknown bounds [...]` | A bounds key isn't in `free_names` (for example a fixed parameter). |
 | `ShapeCheck: problems found` from `run()` | The starting shape touches itself or its parts overlap. Change the start. |
 | `MinGap needs a Composite with at least two parts` | Use `MaxExtension` for single shapes. |
@@ -918,7 +1010,9 @@ Methods on every shape:
 | `full(params)`, `flatten(params)`, `unflatten(vector)` | Convert between partial dicts, Params and flat vectors |
 | `check(params=None, raise_error=False)` | Returns a `ShapeCheck` with `ok`, `problems` and `gaps` |
 | `mesh(params=None, resolution=32)` | `(points, faces)` arrays |
-| `show(params=None, views="3d", annotate=True, check=True, nodes=False, mesh=False, solver=None, backend="matplotlib", **previews)` | Annotated view, solve-free. `plot` is an alias. |
+| `show(params=None, views="3d", annotate=True, all_params=False, check=True, nodes=False, mesh=False, solver=None, backend="matplotlib", **previews)` | Annotated view of the free parameters, solve-free. `plot` is an alias. |
+| `interact(params=None, bounds=None, **show_options)` | Notebook sliders that redraw `show()`, refusing impossible values |
+| `validity(params=None)`, `validate(params=None)` | Each condition with its margin; raise `ValueError` if any fails |
 | `compare(first, second, mode="overlay", labels=("first", "second"), views="3d")` | Overlay or side by side, with the parameter changes |
 | `save_stl(path, params=None)` | STL export |
 

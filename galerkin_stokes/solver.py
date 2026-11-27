@@ -355,6 +355,8 @@ class StokesObject:
         """
         if jacobian and not self.geometry.supports_jacobian:
             raise ValueError("This geometry does not provide a shape Jacobian.")
+        if hasattr(self.geometry, "validate"):
+            self.geometry.validate(params)      # impossible shapes raise ValueError
         params = self.geometry.parameters(params)
         if self._multipart is not None:
             if configuration is not None:
@@ -443,6 +445,8 @@ class StokesObject:
         """
         from .visualize import StokesFlow
 
+        if hasattr(self.geometry, "validate"):
+            self.geometry.validate(params)
         flat = np.asarray(self.geometry.parameters(params), dtype=float)
         key = (flat.tobytes(), quadrature_order)
         cached = getattr(self, "_flow_cache", None)

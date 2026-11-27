@@ -59,8 +59,9 @@ def test_check_drawn_in_place(two_rods):
     assert scene.contact > 0
     ax = two_rods.show({"separation": [0.3, 0.0, 1.2]})
     assert "check: PROBLEMS" in " ".join(t.get_text() for t in ax.figure.texts)
-    helix = Helix(helix_radius=0.5, pitch=0.5, turns=2, tube_radius=0.4)
-    result = helix.check()
+    # An impossible helix cannot be built, but check() still diagnoses the values.
+    helix = Helix(helix_radius=1.0, pitch=2.0, turns=2, tube_radius=0.2)
+    result = helix.check({"helix_radius": 0.5, "pitch": 0.5, "tube_radius": 0.4})
     assert not result.ok and result.locations
     plt.close("all")
 
@@ -84,8 +85,8 @@ def test_markers_nodes_and_reaction(two_rods):
 def test_centroid_of_single_rod():
     scene = _Scene(Rod(4.0, 0.4), None, 32, True, False, None, 5)
     assert np.allclose(scene.centroid, 0, atol=1e-12)
-    lengths = [m["length"] for m in scene.measures()]
-    assert lengths[0] == pytest.approx(4.0, rel=1e-3)
+    text, start, end, _ = next(d for d in scene.dims if d[0].startswith("length"))
+    assert text == "length = 4" and np.linalg.norm(end - start) == pytest.approx(4.0)
     assert scene.check.ok and not scene.placements
 
 

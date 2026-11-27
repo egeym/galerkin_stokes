@@ -488,6 +488,20 @@ class StokesOptimizer:
             for row in gauge:
                 top = np.argsort(-np.abs(row))[:3]
                 log("    " + ", ".join(f"{row[k]:+.2f} {names[k]}" for k in top))
+        conditions = geometry.conditions(geometry.unflatten(jnp.asarray(p0))) \
+            if hasattr(geometry, "conditions") else []
+        if conditions:
+            # Keep every shape possible: each validity margin stays positive.
+            margins = jax.jit(lambda v: jnp.stack(
+                [jnp.asarray(m, dtype=float) for _, m in
+                 geometry.conditions(geometry.unflatten(v))]))
+            margin_jacobian = jax.jit(jax.jacfwd(lambda v: jnp.stack(
+                [jnp.asarray(m, dtype=float) for _, m in
+                 geometry.conditions(geometry.unflatten(v))])))
+            scipy_constraints.append({
+                "type": "ineq", "fun": lambda p: np.asarray(margins(jnp.asarray(p))) - 1e-4,
+                "jac": lambda p: np.asarray(margin_jacobian(jnp.asarray(p)))})
+            log(f"  {len(conditions)} shape validity condition(s) kept as constraints")
         bounds = None
         if self.bounds:
             unknown = set(self.bounds) - set(names)

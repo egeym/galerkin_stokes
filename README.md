@@ -88,6 +88,7 @@ two_rods.free_names   # ['angle', 'rod1.length', 'rod2.length', 'separation[0]',
 print(two_rods)       # tree of parts, placement steps and parameters
 two_rods.show()       # parts, placements, gaps and check results, no solve
 two_rods.show(angle=1.2, views="ortho")   # preview other values in projections
+two_rods.interact()   # notebook sliders; impossible values are refused
 
 wheel = ring(Rod(1.0, 0.2), 6, radius=Param("r", 1.5))     # also array, chain, mirror
 wheel.sweep("r", [1.0, 1.5, 2.0])                          # thumbnails, no solve

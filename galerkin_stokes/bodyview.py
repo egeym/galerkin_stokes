@@ -16,8 +16,11 @@ that turns red near contact. Nothing here solves.
     two_rods.compare(start, end)         # overlay two parameter sets
 
 Matplotlib is the default and works in notebooks: the figure displays when
-it is the cell's result. backend="pyvista" returns an interactive pyvista
-plotter instead; call .show() on it.
+it is the cell's result. Drag to rotate, right-drag to pan and scroll to
+zoom when the backend is interactive (%matplotlib widget in Jupyter, needs
+ipympl; a window from a script). backend="pyvista" returns a pyvista
+plotter instead; call .show() on it. Shape.interact() adds sliders; see
+interactive.py.
 """
 
 import numpy as np
@@ -35,9 +38,11 @@ _VIEWS = {"front": ((0, 2), 1, "front (x, z)"), "side": ((1, 2), 0, "side (y, z)
 class _Scene:
     """Everything show() draws, computed once for one parameter set."""
 
-    def __init__(self, shape, params, resolution, check, nodes, solver, response_L):
+    def __init__(self, shape, params, resolution, check, nodes, solver, response_L,
+                 all_params=False):
         from .shapes import _signed_volume, _sphere_mesh
 
+        self.all_params = all_params
         self.shape = shape
         self.params = shape.full(params)
         directions, faces = _sphere_mesh(resolution)
@@ -62,7 +67,9 @@ class _Scene:
         self.size = float((self.high - self.low).max())
         self.check = shape.check(self.params) if check else None
         self.placements = []
-        if composite:
+        self.dims, self.gimbals = [], []
+        self._annotations(shape, composite)
+        if composite and shape._custom_place is not None:
             for name, (matrix, shift) in shape.placements(self.params).items():
                 matrix, shift = np.asarray(matrix), np.asarray(shift)
                 mirrored = np.linalg.det(matrix) < 0
@@ -95,19 +102,68 @@ class _Scene:
         if keep_nodes:
             self.nodes = {name: np.asarray(points) for name, points in mapped.items()}
 
-    def measures(self):
-        """Each part's main axis and its extent along it, for dimension lines."""
-        out = []
-        for part in self.parts:
-            points = part["points"]
-            center = points.mean(axis=0)
-            _, _, vectors = np.linalg.svd(points - center, full_matrices=False)
-            axis = vectors[0]
-            along = (points - center) @ axis
-            out.append({"name": part["name"], "start": center + along.min() * axis,
-                        "end": center + along.max() * axis,
-                        "length": float(along.max() - along.min()), "color": part["color"]})
-        return out
+    def _shown(self, path):
+        return self.all_params or path not in self.shape.fixed
+
+    def _annotations(self, shape, composite):
+        """Dimension lines and rotation arrows for the parameters show() labels."""
+        from .assembly import evaluate
+        from .shapes import _format, _get
+
+        def label(path):
+            value = np.asarray(_get(self.params, path), dtype=float)
+            return f"{path} = {_format(value) if value.ndim else f'{float(value):.3g}'}"
+
+        if not composite:
+            if hasattr(shape, "dimensions"):
+                for path, start, end in shape.dimensions(self.params):
+                    if self._shown(path):
+                        self.dims.append((label(path), np.asarray(start), end, "k"))
+            return
+        context = shape._context(self.params)
+        placed = shape._placed(self.params)
+        names = shape._paths
+        colors = {part["name"]: part["color"] for part in self.parts}
+        many, seen = len(shape._entries) > 3, set()
+        for entry in shape._entries:
+            color = colors[entry.name]
+            final_matrix, final_shift = (np.asarray(x) for x in
+                                         shape._placement(entry, placed, context))
+            values = shape._part_params(entry, self.params, context)
+            links = getattr(entry.surface, "links", {})
+            for path, start, end in entry.surface.dimensions(values):
+                full = names[links[path].uid] if path in links else f"{entry.name}.{path}"
+                # Many identical parts (a ring, an array): dimension the first one only.
+                key = (path, np.asarray(_get(values, path), dtype=float).tobytes(),
+                       type(entry.surface).__name__)
+                if many and key in seen:
+                    continue
+                seen.add(key)
+                if self._shown(full):
+                    move = lambda x: final_matrix @ np.asarray(x) + final_shift
+                    self.dims.append((label(full), move(start),
+                                      None if end is None else move(end), color))
+            center = next(p["points"] for p in self.parts if p["name"] == entry.name).mean(0)
+            matrix, shift = np.eye(3), np.zeros(3)
+            for op in entry.ops:
+                before = shift
+                matrix, shift = (np.asarray(x) for x in op.apply(matrix, shift, context))
+                paths = [names[p.uid] for p in op.params if p.uid in names]
+                if not paths or not any(self._shown(path) for path in paths):
+                    continue
+                # The rest of the placement after this step, as world = G(x).
+                rest = final_matrix @ np.linalg.inv(matrix)
+                offset = final_shift - rest @ shift
+                if op.kind == "move":
+                    start, end = rest @ before + offset, rest @ shift + offset
+                    text = label(paths[0]) if len(paths) == 1 else \
+                        f"{', '.join(paths)}: {np.linalg.norm(end - start):.3g}"
+                    self.dims.append((text, start, end, color))
+                elif op.kind == "rotate":
+                    axis = rest @ np.asarray(evaluate(op.args["axis"], context), dtype=float)
+                    angle = float(evaluate(op.args["angle"], context))
+                    self.gimbals.append((f"{', '.join(paths)} = {np.degrees(angle):.1f}°",
+                                         center, axis / np.linalg.norm(axis), color))
 
 
 def _rotation_angle_axis(matrix):
@@ -144,17 +200,22 @@ def _format_vector(vector):
     return "(" + ", ".join(f"{v:.3g}" for v in vector) + ")"
 
 
-def _parameter_text(shape, params, overrides):
+def _parameter_text(shape, params, overrides, all_params=False):
     from .shapes import _format, _leaves
 
-    lines = []
+    lines, hidden = [], 0
     for path, value in _leaves(params):
         flags = []
         if path in shape.fixed:
+            if not all_params:
+                hidden += 1
+                continue
             flags.append("fixed")
         if any(path == key or path.startswith(key + ".") for key in overrides):
             flags.append("preview")
         lines.append(f"{path} = {_format(value)}" + (f"  ({', '.join(flags)})" if flags else ""))
+    if hidden:
+        lines.append(f"({hidden} fixed hidden; all_params=True shows them)")
     return "\n".join(lines)
 
 
@@ -199,6 +260,9 @@ def _draw_parts_3d(ax, scene, *, alpha=1.0, color=None, mesh=False, label=True):
 
     light = np.array([0.4, -0.5, 0.75])
     light /= np.linalg.norm(light)
+    # One collection for all parts, so their faces are depth-sorted together and
+    # the annotations can be drawn on top of the whole body.
+    every, every_color = [], []
     for part in scene.parts:
         points, faces = part["points"], part["faces"]
         triangles = points[faces]
@@ -206,15 +270,18 @@ def _draw_parts_3d(ax, scene, *, alpha=1.0, color=None, mesh=False, label=True):
         normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-300)
         shade = 0.55 + 0.45 * np.clip(normals @ light, 0, 1)
         base = np.array(mcolors.to_rgb(color or part["color"]))
-        colors = np.clip(base[None] * shade[:, None], 0, 1)
-        collection = Poly3DCollection(
-            triangles, facecolors=np.column_stack([colors, np.full(len(colors), alpha)]),
-            edgecolors=(0, 0, 0, 0.25) if mesh else "none", linewidths=0.3 if mesh else 0)
-        ax.add_collection3d(collection)
+        every.append(triangles)
+        every_color.append(np.clip(base[None] * shade[:, None], 0, 1))
         if label and len(scene.parts) > 1:
             top = points[np.argmax(points[:, 2])]
             ax.text(*(top + 0.04 * scene.size * np.array([0, 0, 1])), part["name"],
-                    color=part["color"], fontsize=9, fontweight="bold", ha="center")
+                    color=part["color"], fontsize=9, fontweight="bold", ha="center",
+                    zorder=21)
+    colors = np.concatenate(every_color)
+    collection = Poly3DCollection(
+        np.concatenate(every), facecolors=np.column_stack([colors, np.full(len(colors), alpha)]),
+        edgecolors=(0, 0, 0, 0.25) if mesh else "none", linewidths=0.3 if mesh else 0)
+    ax.add_collection3d(collection)
 
 
 def _frame_3d(ax, low, high):
@@ -238,8 +305,51 @@ def _arc(axis, angle, center, radius, start=None):
     return center + radius * (np.cos(t)[:, None] * start + np.sin(t)[:, None] * other)
 
 
+def _perpendicular(vector):
+    helper = np.eye(3)[np.argmin(np.abs(vector))]
+    side = np.cross(vector, helper)
+    return side / np.linalg.norm(side)
+
+
+def _dimension_3d(ax, start, end, text, color, size):
+    """A |---| dimension line from start to end, or a label at start when end is None."""
+    if end is None:
+        if text:
+            ax.text(*start, f" {text}", fontsize=8, color=color, zorder=20)
+        return
+    start, end = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
+    span = end - start
+    if np.linalg.norm(span) < 1e-9 * max(size, 1e-300):
+        return
+    tick = 0.035 * size * _perpendicular(span / np.linalg.norm(span))
+    ax.plot(*np.stack([start, end]).T, color=color, linewidth=1.4, zorder=20)
+    for point in (start, end):
+        ax.plot(*np.stack([point - tick, point + tick]).T, color=color, linewidth=1.4,
+                zorder=20)
+    if text:
+        ax.text(*((start + end) / 2 + 1.5 * tick), f" {text}", fontsize=8, color=color,
+                zorder=20)
+
+
+def _gimbal_3d(ax, center, axis, radius, text, color):
+    """A round arrow about axis through center: a rotation degree of freedom."""
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    arc = _arc(axis, 1.6 * np.pi, np.asarray(center, dtype=float), radius)
+    ax.plot(*arc.T, color=color, linewidth=2.0, zorder=20)
+    tangent = arc[-1] - arc[-2]
+    tangent = tangent / np.linalg.norm(tangent) * 0.35 * radius
+    ax.quiver(*arc[-1], *tangent, color=color, linewidth=2.0, arrow_length_ratio=0.9,
+              zorder=20)
+    ax.plot(*np.stack([center - 1.3 * radius * axis, center + 1.3 * radius * axis]).T,
+            color=color, linewidth=0.8, linestyle="--", zorder=20)
+    if text:
+        ax.text(*(arc[len(arc) // 3]), f" {text}", fontsize=8, color=color, zorder=20)
+
+
 def _annotate_3d(ax, scene, annotate):
     size = scene.size
+    ax.computed_zorder = False      # dimension lines and labels stay in front of the body
     marks = [(np.zeros(3), "origin", "k", "+")]
     marks.append((scene.centroid, "centroid", "tab:gray", "o"))
     if scene.reaction is not None:
@@ -248,33 +358,25 @@ def _annotate_3d(ax, scene, annotate):
         ax.scatter(*point, color=color, marker=marker, s=60 if marker != "o" else 25,
                    depthshade=False, label=text)
     if annotate:
-        for measure in scene.measures():
-            segment = np.stack([measure["start"], measure["end"]])
-            ax.plot(*segment.T, color=measure["color"] if len(scene.parts) > 1 else "k",
-                    linestyle=":", linewidth=1.2)
-            middle = segment.mean(axis=0)
-            ax.text(*middle, f"  {measure['length']:.3g}", fontsize=8,
-                    color=measure["color"] if len(scene.parts) > 1 else "k")
-        # With many parts, draw placements without their labels to stay readable.
+        for text, start, end, color in scene.dims:
+            _dimension_3d(ax, start, end, text, color, size)
+        for text, center, axis, color in scene.gimbals:
+            _gimbal_3d(ax, center, axis, 0.22 * size, text, color)
+        # Bodies with a place function: draw what it does.
         quiet = len(scene.parts) > 3
         for placed in scene.placements:
             color = next(p["color"] for p in scene.parts if p["name"] == placed["name"])
             shift = placed["shift"]
             if np.linalg.norm(shift) > 1e-12:
-                ax.quiver(0, 0, 0, *shift, color=color, linewidth=1.8, arrow_length_ratio=0.08)
-                if not quiet:
-                    ax.text(*(shift / 2), f" {placed['name']} at {_format_vector(shift)}",
-                            fontsize=8, color=color)
+                _dimension_3d(ax, np.zeros(3), shift, None if quiet else
+                              f"{placed['name']} at {_format_vector(shift)}", color, size)
             if placed.get("mirrored"):
                 ax.text(*shift, f" {placed['name']}: mirrored (opposite chirality)",
-                        fontsize=8, color=color, style="italic")
+                        fontsize=8, color=color, style="italic", zorder=20)
             if placed["angle"] > 1e-9 and not quiet:
-                arc = _arc(placed["axis"], placed["angle"], shift, 0.18 * size)
-                ax.plot(*arc.T, color=color, linewidth=1.8)
-                ax.plot(*np.stack([shift, shift + 0.25 * size * placed["axis"]]).T,
-                        color=color, linewidth=0.8, linestyle="--")
-                ax.text(*arc[-1], f" {np.degrees(placed['angle']):.1f}° about "
-                        f"{_format_vector(placed['axis'])}", fontsize=8, color=color)
+                _gimbal_3d(ax, shift, placed["axis"], 0.18 * size,
+                           f"{np.degrees(placed['angle']):.1f}° about "
+                           f"{_format_vector(placed['axis'])}", color)
     if scene.check is not None:
         for point, text in scene.check.locations:
             ax.scatter(*point, color="red", marker="x", s=120, linewidths=3, depthshade=False)
@@ -330,16 +432,32 @@ def _annotate_projection(ax, scene, a, b, annotate):
         ax.scatter(scene.reaction[a], scene.reaction[b], color="tab:purple", marker="*", s=80,
                    zorder=5)
     if annotate:
-        for measure in scene.measures():
-            segment = np.stack([measure["start"], measure["end"]])[:, [a, b]]
-            if np.linalg.norm(segment[1] - segment[0]) > 0.2 * scene.size:
-                ax.plot(*segment.T, color="k", linestyle=":", linewidth=1, zorder=4)
+        depth = 3 - a - b
+        for text, start, end, color in scene.dims:
+            if end is None:
+                continue
+            p, q = np.asarray(start)[[a, b]], np.asarray(end)[[a, b]]
+            if np.linalg.norm(q - p) > 0.03 * scene.size:
+                span = (q - p) / np.linalg.norm(q - p)
+                tick = 0.03 * scene.size * np.array([-span[1], span[0]])
+                ax.plot(*np.stack([p, q]).T, color=color, linewidth=1.2, zorder=6)
+                for point in (p, q):
+                    ax.plot(*np.stack([point - tick, point + tick]).T, color=color,
+                            linewidth=1.2, zorder=6)
+        for text, center, axis, color in scene.gimbals:
+            if abs(axis[depth]) > 0.6:      # the rotation shows as a turn in this view
+                t = np.linspace(0, 1.6 * np.pi, 40) * np.sign(axis[depth])
+                radius = 0.18 * scene.size
+                circle = np.asarray(center)[[a, b]] + radius * np.stack([np.cos(t), np.sin(t)], 1)
+                ax.plot(*circle.T, color=color, linewidth=1.6, zorder=6)
+                ax.annotate("", xy=circle[-1], xytext=circle[-3], zorder=6,
+                            arrowprops=dict(arrowstyle="-|>", color=color, linewidth=1.6))
         for placed in scene.placements:
             shift = placed["shift"][[a, b]]
             if np.linalg.norm(shift) > 1e-9 * scene.size:
                 color = next(p["color"] for p in scene.parts if p["name"] == placed["name"])
                 ax.annotate("", xy=shift, xytext=(0, 0), zorder=6,
-                            arrowprops=dict(arrowstyle="->", color=color, linewidth=1.5))
+                            arrowprops=dict(arrowstyle="|-|", color=color, linewidth=1.5))
     if scene.check is not None:
         for point, _ in scene.check.locations:
             ax.scatter(point[a], point[b], color="red", marker="x", s=100, linewidths=3, zorder=7)
@@ -359,7 +477,7 @@ def _annotate_projection(ax, scene, a, b, annotate):
 
 
 def _side_text(fig, scene, overrides, x=0.01):
-    text = _parameter_text(scene.shape, scene.params, overrides)
+    text = _parameter_text(scene.shape, scene.params, overrides, scene.all_params)
     fig.text(x, 0.98, f"{scene.shape.name}\n{text}", va="top", ha="left", fontsize=7,
              family="monospace")
     check, color = _check_text(scene)
@@ -368,9 +486,10 @@ def _side_text(fig, scene, overrides, x=0.01):
                  family="monospace")
 
 
-def show(shape, params=None, *, views="3d", annotate=True, check=True, nodes=False,
-         mesh=False, solver=None, response_L=5, ax=None, resolution=32, color=None,
-         alpha=1.0, backend="matplotlib", title=None, **overrides):
+def show(shape, params=None, *, views="3d", annotate=True, all_params=False, check=True,
+         nodes=False, mesh=False, solver=None, response_L=5, ax=None, resolution=32,
+         color=None, alpha=1.0, backend="matplotlib", title=None, side_text=None,
+         **overrides):
     """Draw a shape with its parts, parameters and check results; see the module docstring.
 
     params      parameter values (None, a dict, Params or a flat vector).
@@ -379,7 +498,9 @@ def show(shape, params=None, *, views="3d", annotate=True, check=True, nodes=Fal
                 params dict with dotted names for nested values:
                 show({"rod2.length": 3.0}).
     views       "3d" (one panel) or "ortho" (front, side, top and 3D).
-    annotate    label part lengths, placements and parameters.
+    annotate    draw free parameters: lengths as |-| dimension lines and
+                rotation angles as round arrows about their axes.
+    all_params  include fixed parameters in the labels and the list.
     check       run check() and draw problems and gaps in place.
     nodes       overlay the solver's quadrature target nodes.
     mesh        draw the triangle edges.
@@ -387,6 +508,8 @@ def show(shape, params=None, *, views="3d", annotate=True, check=True, nodes=Fal
                 center of reaction is marked if it last solved these
                 parameters.
     ax          draw the 3D view into existing axes (views="3d" only).
+    side_text   write the parameter list and check result beside the view
+                (default: only when show() makes the figure).
     backend     "matplotlib" or "pyvista".
 
     Returns the 3D axes for views="3d", the figure for views="ortho", or a
@@ -404,7 +527,7 @@ def show(shape, params=None, *, views="3d", annotate=True, check=True, nodes=Fal
             merged = params
     if overrides:
         merged.update(overrides)
-    scene = _Scene(shape, merged, resolution, check, nodes, solver, response_L)
+    scene = _Scene(shape, merged, resolution, check, nodes, solver, response_L, all_params)
     title = title or shape.name + (" (preview)" if overrides else "")
     if backend == "pyvista":
         return _show_pyvista(scene, annotate, mesh, overrides, title, color, alpha)
@@ -414,10 +537,14 @@ def show(shape, params=None, *, views="3d", annotate=True, check=True, nodes=Fal
 
     if views == "3d":
         if ax is None:
+            from .interactive import interaction_hint
+
+            interaction_hint()
             fig = plt.figure(figsize=(8.5, 6.5))
             ax = fig.add_axes([0.25, 0.05, 0.72, 0.88], projection="3d")
-            if annotate or check:
-                _side_text(fig, scene, overrides)
+            side_text = True if side_text is None else side_text
+        if side_text and (annotate or check):
+            _side_text(ax.figure, scene, overrides)
         _draw_parts_3d(ax, scene, alpha=alpha, color=color, mesh=mesh)
         _annotate_3d(ax, scene, annotate)
         _frame_3d(ax, scene.low, scene.high)
@@ -517,6 +644,9 @@ def compare(shape, first=None, second=None, *, mode="overlay", labels=("first", 
         raise ValueError('views must be "3d" or "ortho".')
     import matplotlib.pyplot as plt
 
+    from .interactive import interaction_hint
+
+    interaction_hint()
     if mode == "side":
         fig = plt.figure(figsize=(13, 6))
         for k, (scene, label) in enumerate(((one, labels[0]), (two, labels[1]))):
@@ -596,17 +726,31 @@ def _show_pyvista(scene, annotate, mesh, overrides, title, color, alpha):
             names.append(part["name"])
     plotter.add_point_labels(np.array(points), names, point_size=8, font_size=12)
     if annotate:
-        for measure in scene.measures():
-            plotter.add_mesh(pyvista.Line(measure["start"], measure["end"]), color="black",
-                             line_width=2)
+        for text, start, end, part_color in scene.dims:
+            start = np.asarray(start, dtype=float)
+            if end is None:
+                plotter.add_point_labels(start[None], [text], font_size=10, point_size=1)
+                continue
+            end = np.asarray(end, dtype=float)
+            tick = 0.03 * scene.size * _perpendicular(end - start)
+            for point in (start, end):
+                plotter.add_mesh(pyvista.Line(point - tick, point + tick), color=part_color,
+                                 line_width=3)
+            plotter.add_mesh(pyvista.Line(start, end), color=part_color, line_width=2)
+            plotter.add_point_labels(((start + end) / 2)[None], [text], font_size=10,
+                                     point_size=1, text_color=part_color)
+        for text, center, axis, part_color in scene.gimbals:
+            arc = _arc(axis, 1.6 * np.pi, np.asarray(center), 0.22 * scene.size)
+            plotter.add_lines(np.repeat(arc, 2, axis=0)[1:-1], color=part_color, width=3)
+            plotter.add_mesh(pyvista.Cone(center=arc[-1], direction=arc[-1] - arc[-3],
+                                          height=0.05 * scene.size, radius=0.02 * scene.size),
+                             color=part_color)
+            plotter.add_point_labels(arc[len(arc) // 2][None], [text], font_size=10,
+                                     point_size=1, text_color=part_color)
         for placed in scene.placements:
             if np.linalg.norm(placed["shift"]) > 1e-12:
-                plotter.add_mesh(pyvista.Arrow(start=(0, 0, 0), direction=placed["shift"],
-                                               scale=float(np.linalg.norm(placed["shift"]))),
-                                 color="black")
-            if placed["angle"] > 1e-9:
-                arc = _arc(placed["axis"], placed["angle"], placed["shift"], 0.18 * scene.size)
-                plotter.add_lines(np.repeat(arc, 2, axis=0)[1:-1], color="black", width=3)
+                plotter.add_mesh(pyvista.Line(np.zeros(3), placed["shift"]), color="black",
+                                 line_width=2)
     if scene.check is not None:
         for point, text in scene.check.locations:
             plotter.add_point_labels(point[None], [text], text_color="red", point_color="red",

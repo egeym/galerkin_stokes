@@ -1,6 +1,7 @@
 # galerkin_stokes user's guide
 
-This guide shows how to use the package. The [README](README.md) explains how
+This guide shows how to use the package. For a quick tour with saved
+outputs, open [getting_started.ipynb](getting_started.ipynb) first. The [README](README.md) explains how
 it works and the math behind it.
 
 Every code block runs as written. They build on each other, so run them in

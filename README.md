@@ -12,7 +12,8 @@ There are three layers, each usable on its own:
 | **StokesObject** | Solves for the 11×11 grand resistance matrix R, and optionally dR/dp exactly. | `solver.py`, `multipart.py` |
 | **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimizer.py`, `problem.py`, `invariants.py` |
 
-**New here? Start with the [user's guide](USER_GUIDE.md)**, which walks through
+**New here? Open [getting_started.ipynb](getting_started.ipynb)** for a one-minute
+walkthrough with outputs, then the **[user's guide](USER_GUIDE.md)**, which walks through
 setup, shapes, solving, objectives, optimization and troubleshooting.
 
 Everything a script needs imports from the package itself:

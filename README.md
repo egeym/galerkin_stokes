@@ -26,7 +26,7 @@ them.
 
 ```sh
 python -m pip install numpy scipy jax numba matplotlib   # numba and matplotlib are optional
-pytest -q                                                # 101 tests, about 2 minutes
+pytest -q                                                # 110 tests, about 3 minutes
 ```
 
 `galerkin_stokes` itself needs only NumPy and SciPy. The shapes, optimizer,
@@ -68,26 +68,36 @@ peanut.show()
 `shape.fix("radius")` or `shape.fix(radius=0.2)` holds a parameter constant.
 `shape.free_names` lists the entries of the flat parameter vector.
 
-### Rigid aggregates
+### Building bodies
+
+Assemble shapes with `+`, place them with `moved`, `rotated`, `at` and
+`mirrored`, and use `Param` for anything the optimizer should move. A named
+Param used in several places is one shared parameter.
 
 ```python
-from galerkin_stokes import Composite, Rod, rotation
+from galerkin_stokes import Composite, Param, Rod, Sphere, ring, chain
 
-two_rods = Composite(
-    {"rod1": Rod(3.0, 0.3), "rod2": Rod(2.0, 0.3)},
-    params={"separation": [0.8, 0.0, 2.5], "angle": 0.6},
-    place=lambda p: {"rod2": (rotation([1, 0, 0], p.angle), p.separation)},
-).fix("rod1.radius", "rod2.radius")
+two_rods = Composite({
+    "rod1": Rod(3.0, 0.3),
+    "rod2": Rod(2.0, 0.3).rotated("x", Param("angle", 0.6))
+                         .moved(Param("separation", [0.8, 0.0, 2.5])),
+}).fix("rod1.radius", "rod2.radius")
 
 two_rods.free_names   # ['angle', 'rod1.length', 'rod2.length', 'separation[0]', ...]
-two_rods.show()        # parts, placements, gaps and check results, no solve
+print(two_rods)       # tree of parts, placement steps and parameters
+two_rods.show()       # parts, placements, gaps and check results, no solve
 two_rods.show(angle=1.2, views="ortho")   # preview other values in projections
-two_rods.save_stl("two_rods.stl")
+
+wheel = ring(Rod(1.0, 0.2), 6, radius=Param("r", 1.5))     # also array, chain, mirror
+wheel.sweep("r", [1.0, 1.5, 2.0])                          # thumbnails, no solve
 R = StokesObject(geometry=two_rods, response_L=5).solve()
 ```
 
-`place(p)` returns `{part: (rotation matrix, translation)}`. It may depend on
-any parameter, and parts it leaves out stay where their own maps put them.
+Parts stay separate surfaces, rigidly joined. This is an assembly, not a
+boolean merge, so parts must not overlap. The older
+`Composite(parts, params, place=lambda p: ...)` form still works, for
+placements the methods can't express. See the
+[user's guide](USER_GUIDE.md#building-bodies-assemblies).
 
 ### Optimizing
 
@@ -407,7 +417,8 @@ galerkin_stokes/
   multipart.py     block system for Composite shapes
   geometry.py      Geometry interface, RadialHarmonicGeometry, SurfaceMapGeometry
   shapes.py        named-parameter JAX shapes, Composite, check/mesh/STL
-  bodyview.py      Shape.show() and Shape.compare(): annotated, solve-free views
+  bodyview.py      Shape.show(), compare() and sweep(): annotated, solve-free views
+  assembly.py      Param, placement steps, ring/array/chain/mirror patterns
   jax_geometry.py  JaxGeometry: any JAX map with a flat parameter vector
   affine.py        affine modes, AffineConfiguration, kim_karrila_tensors
   harmonics.py     real spherical harmonics and sphere rules

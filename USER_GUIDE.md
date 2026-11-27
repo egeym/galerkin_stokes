@@ -36,7 +36,7 @@ add it to your path:
 
 ```sh
 export PYTHONPATH=/path/to/galerkin_stokes:$PYTHONPATH
-pytest -q   # from the galerkin folder: 101 tests, about 2 minutes
+pytest -q   # from the galerkin folder: 110 tests, about 3 minutes
 ```
 
 Everything a script needs imports from the package itself:
@@ -48,7 +48,7 @@ from galerkin_stokes import (
     StokesObject, StokesOptimizer, OptimizationResult,
     MinGap, MaxExtension, Roughness, Proximal, ParameterPenalty,
     covariant, contract, trace, norm, det, eigenvalues, DELTA, EPS,
-    irreducible_parts, plot_glyph,
+    irreducible_parts, plot_glyph, Param, ring, array, chain, mirror,
 )
 import matplotlib.pyplot as plt
 ```
@@ -169,29 +169,116 @@ The rules for `fn`:
 - Set `degree` to roughly the polynomial degree in `d`. It is a hint for the
   default quadrature.
 
-### Rigid aggregates
+### Building bodies: assemblies
 
-A `Composite` joins several shapes rigidly. Its own parameters, such as
-separations and angles, feed a `place` function. `place(p)` returns
-`{part: (rotation matrix, translation)}`, and parts it leaves out stay where
-their own maps put them. Inside `place`, the part parameters are under the
-part's name, as in `p.rod1.length`.
+A body made of several shapes is an assembly, a `Composite`. Its parts are
+rigidly joined but stay separate surfaces: they are not merged into one,
+and they must not overlap. `check()` and `show()` report overlaps. The
+solver couples the parts hydrodynamically.
+
+Every shape has placement methods. Each returns a new placed copy and leaves
+the original unchanged, so you can chain them:
+
+| Method | Does |
+|---|---|
+| `shape.moved(offset)` | Moves by a 3-vector |
+| `shape.rotated(axis, angle)` | Rotates about `"x"`, `"y"`, `"z"` or a vector through the origin |
+| `shape.at(position, axis=None, angle=0)` | Rotates, then moves to `position` |
+| `shape.mirrored(plane)` | Mirror image across `"xy"`, `"xz"`, `"yz"` or a plane with this normal |
+| `shape.named(name)` | Names the part |
+
+`a + b` assembles shapes. So do `Composite([a, b, ...])`, which works with
+list comprehensions, and `Composite({"name": a, ...})`. Nested assemblies
+flatten into one list of parts. Parts are named `part0`, `part1`, ... unless
+you name them, and each part's own parameters sit under its name, as in
+`part1.length`.
+
+Placement arguments can be numbers, which are constants, or `Param`s, which
+are optimized:
 
 ```python
-two_rods = Composite(
-    {"rod1": Rod(3.0, 0.3), "rod2": Rod(2.0, 0.3)},
-    params={"separation": [0.8, 0.0, 2.5], "angle": 0.6},
-    place=lambda p: {"rod2": (rotation([1, 0, 0], p.angle), p.separation)},
-).fix("rod1.radius", "rod2.radius")
+from galerkin_stokes import Param, ring, array, chain, mirror
+
+two_rods = Composite({
+    "rod1": Rod(3.0, 0.3),
+    "rod2": Rod(2.0, 0.3).rotated("x", Param("angle", 0.6))
+                         .moved(Param("separation", [0.8, 0.0, 2.5])),
+}).fix("rod1.radius", "rod2.radius")
 
 print(two_rods.free_names)
 # ['angle', 'rod1.length', 'rod2.length', 'separation[0]', 'separation[1]', 'separation[2]']
+print(two_rods)           # a tree of parts, placement steps and parameters
 print(two_rods.check())   # also reports the gap between each pair of parts
 ```
 
-`rotation(axis, angle)` is differentiable in both arguments. You can make an
-angle or axis a parameter. Placements can be built from any JAX expression of
-the parameters, for example to keep a hinge point fixed.
+**Shared parameters.** A named `Param` is one parameter wherever you use it.
+`fix`, `bounds` and `show(name=...)` all take its name.
+
+- `Param(0.6)`, with no name, is named after its first use, such as
+  `part1.angle`.
+- Shape constructors accept Params too. `Rod(L, 0.3)` used twice gives two
+  rods with one shared length.
+- Arithmetic works, as in `L / 2` or `[0, 0, L + gap]`.
+
+```python
+tilt = Param("tilt", 0.6)
+arm = Rod(2.0, 0.3)
+three_rods = (Rod(3.0, 0.3)
+              + arm.rotated("x", tilt).moved([0.8, 0, 2.5])
+              + arm.rotated("x", -tilt).moved([-0.8, 0, -2.5]))   # tilt is shared
+print(three_rods.free_names)   # [..., 'tilt']: one parameter for both arms
+
+L = Param("L", 2.0)
+dumbbell = Rod(L, 0.3) + Sphere(0.5).moved([0, 0, L / 2 + 0.6]) + Sphere(0.5).moved([0, 0, -L / 2 - 0.6])
+print(dumbbell)                # both spheres follow the rod's length
+```
+
+**Patterns** build common arrangements:
+
+```python
+wheel = ring(Rod(1.0, 0.2).rotated("y", np.pi / 2), 6, radius=Param("r", 1.5))
+row = array(Sphere(0.3), 4, spacing=Param("s", 1.0), axis="x")
+links = chain([Rod(L, 0.3), Sphere(0.5), Rod(L, 0.3)], gap=Param("gap", 0.3))
+pair = mirror(Helix(0.6, 1.5, 1.0, 0.15).moved([1.5, 0, 0]), "yz")
+print(links.free_names)        # ['L', 'gap', 'part0.radius', 'part1.radius', 'part2.radius']
+```
+
+- `ring(shape, n, radius, axis="z")` places n copies around a circle, each
+  turned to face outward.
+- `array(shape, n, spacing, axis="x")` places n copies in a row centered on
+  the origin.
+- `chain(shapes, gap, axis="z")` lays shapes end to end, with their edges
+  following their own parameters. Lengthening a link keeps the gaps.
+- `mirror(shape, plane)` gives the shape plus its mirror image.
+
+A mirror image has the opposite chirality. `mirrored()` prints a note, and
+`print(body)` marks mirrored parts. The helix pair above has tr B = 0.
+
+**Sweeps.** `sweep(name, values)` draws a strip of thumbnails on one scale,
+without solving. A title turns red when that value fails `check()`, for
+example when the ring's parts overlap at a small radius:
+
+```python
+wheel.sweep("r", [0.6, 1.0, 1.5, 2.0])
+plt.close("all")
+```
+
+**The escape hatch.** For placements the methods can't express, pass extra
+parameters and a `place(p)` function. It returns `{part: (rotation matrix,
+translation)}` and is applied after each part's own placement steps. Inside
+`place`, part parameters are under the part's name, as in `p.rod1.length`.
+`rotation(axis, angle)` is differentiable in both arguments:
+
+```python
+hinged = Composite(
+    {"rod1": Rod(3.0, 0.3), "rod2": Rod(2.0, 0.3)},
+    params={"separation": [0.8, 0.0, 2.5], "angle": 0.6},
+    place=lambda p: {"rod2": (rotation([1, 0, 0], p.angle), p.separation)},
+)
+print(hinged.moved([0, 0, 1.0]).free_names)   # it can still be moved and shown
+```
+
+An assembly with a `place` function can't join another one with `+`.
 
 ### Looking at a shape
 
@@ -834,7 +921,18 @@ Methods on every shape:
 | `compare(first, second, mode="overlay", labels=("first", "second"), views="3d")` | Overlay or side by side, with the parameter changes |
 | `save_stl(path, params=None)` | STL export |
 
-Composites also have `parts`, `placements(params)` and `part_geometry(name)`.
+Placement and assembly, on every shape:
+
+| Method | Does |
+|---|---|
+| `moved(offset)`, `rotated(axis, angle)`, `at(position, axis, angle)`, `mirrored(plane)` | Placed copies. Arguments can be numbers or `Param`s. |
+| `named(name)`, `a + b`, `Composite([...])`, `Composite({...})` | Assemble parts, flattening nested assemblies |
+| `sweep(name, values)` | Thumbnail strip, no solve |
+| `Param(name, value)`, `Param(value)` | An optimizable value, shared by every use |
+| `ring`, `array`, `chain`, `mirror` | Patterns |
+
+Composites also have `parts`, `placements(params)`, `part_geometry(name)`,
+and `print(body)` for the part tree.
 
 ### Solver (`galerkin_stokes.solver`)
 

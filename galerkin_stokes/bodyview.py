@@ -65,10 +65,14 @@ class _Scene:
         if composite:
             for name, (matrix, shift) in shape.placements(self.params).items():
                 matrix, shift = np.asarray(matrix), np.asarray(shift)
-                angle, axis = _rotation_angle_axis(matrix)
-                if np.linalg.norm(shift) > 1e-12 or angle > 1e-9:
+                mirrored = np.linalg.det(matrix) < 0
+                # A mirror is a reflection after a rotation; show the rotation part.
+                angle, axis = _rotation_angle_axis(-matrix if mirrored else matrix)
+                if mirrored:
+                    angle = 0.0
+                if np.linalg.norm(shift) > 1e-12 or angle > 1e-9 or mirrored:
                     self.placements.append({"name": name, "shift": shift, "angle": angle,
-                                            "axis": axis})
+                                            "axis": axis, "mirrored": mirrored})
         self.reaction = _cached_reaction(solver, shape, self.params)
         self.nodes = None
         self.contact = None
@@ -154,12 +158,31 @@ def _parameter_text(shape, params, overrides):
     return "\n".join(lines)
 
 
+def _shown_pairs(scene):
+    """Pairs whose gap is drawn: all of them for up to three parts, else each nearest pair."""
+    gaps = scene.check.gaps
+    if len(scene.parts) <= 3:
+        return list(gaps)
+    keep = set()
+    for part in scene.parts:
+        mine = [pair for pair in gaps if part["name"] in pair]
+        if mine:
+            keep.add(min(mine, key=gaps.get))
+    keep |= {pair for pair, gap in gaps.items()
+             if scene.contact is not None and gap < scene.contact}
+    return [pair for pair in gaps if pair in keep]
+
+
 def _check_text(scene):
     if scene.check is None:
         return None, "black"
     lines = ["check: ok" if scene.check.ok else "check: PROBLEMS"]
     lines += [f"  {problem}" for problem in scene.check.problems]
-    for (a, b), gap in scene.check.gaps.items():
+    pairs = _shown_pairs(scene)
+    if len(pairs) < len(scene.check.gaps):
+        lines.append(f"  nearest neighbors of {len(scene.parts)} parts:")
+    for (a, b) in pairs:
+        gap = scene.check.gaps[(a, b)]
         near = scene.contact is not None and gap < scene.contact
         lines.append(f"  gap {a}-{b}: {gap:.3g}" + ("  (near contact)" if near else ""))
     bad = not scene.check.ok or any(
@@ -232,14 +255,20 @@ def _annotate_3d(ax, scene, annotate):
             middle = segment.mean(axis=0)
             ax.text(*middle, f"  {measure['length']:.3g}", fontsize=8,
                     color=measure["color"] if len(scene.parts) > 1 else "k")
+        # With many parts, draw placements without their labels to stay readable.
+        quiet = len(scene.parts) > 3
         for placed in scene.placements:
             color = next(p["color"] for p in scene.parts if p["name"] == placed["name"])
             shift = placed["shift"]
             if np.linalg.norm(shift) > 1e-12:
                 ax.quiver(0, 0, 0, *shift, color=color, linewidth=1.8, arrow_length_ratio=0.08)
-                ax.text(*(shift / 2), f" {placed['name']} at {_format_vector(shift)}",
-                        fontsize=8, color=color)
-            if placed["angle"] > 1e-9:
+                if not quiet:
+                    ax.text(*(shift / 2), f" {placed['name']} at {_format_vector(shift)}",
+                            fontsize=8, color=color)
+            if placed.get("mirrored"):
+                ax.text(*shift, f" {placed['name']}: mirrored (opposite chirality)",
+                        fontsize=8, color=color, style="italic")
+            if placed["angle"] > 1e-9 and not quiet:
                 arc = _arc(placed["axis"], placed["angle"], shift, 0.18 * size)
                 ax.plot(*arc.T, color=color, linewidth=1.8)
                 ax.plot(*np.stack([shift, shift + 0.25 * size * placed["axis"]]).T,
@@ -250,12 +279,15 @@ def _annotate_3d(ax, scene, annotate):
         for point, text in scene.check.locations:
             ax.scatter(*point, color="red", marker="x", s=120, linewidths=3, depthshade=False)
             ax.text(*point, f"  {text}", color="red", fontsize=8, fontweight="bold")
-        for pair, (a, b) in scene.check.closest.items():
+        many = len(scene.parts) > 3
+        for pair in _shown_pairs(scene):
+            a, b = scene.check.closest[pair]
             gap = scene.check.gaps[pair]
             near = scene.contact is not None and gap < scene.contact
             color = "red" if near or not scene.check.ok else "0.3"
             ax.plot(*np.stack([a, b]).T, color=color, linestyle="--", linewidth=1.5)
-            ax.text(*((a + b) / 2), f" gap {gap:.3g}", fontsize=8, color=color)
+            if not many or near:
+                ax.text(*((a + b) / 2), f" gap {gap:.3g}", fontsize=8, color=color)
     if scene.nodes is not None:
         for k, points in enumerate(scene.nodes.values()):
             ax.scatter(*points.T, s=2, color="k", depthshade=False,
@@ -311,7 +343,8 @@ def _annotate_projection(ax, scene, a, b, annotate):
     if scene.check is not None:
         for point, _ in scene.check.locations:
             ax.scatter(point[a], point[b], color="red", marker="x", s=100, linewidths=3, zorder=7)
-        for pair, (p, q) in scene.check.closest.items():
+        for pair in _shown_pairs(scene):
+            p, q = scene.check.closest[pair]
             gap = scene.check.gaps[pair]
             near = scene.contact is not None and gap < scene.contact
             ax.plot([p[a], q[a]], [p[b], q[b]], color="red" if near or not scene.check.ok
@@ -409,6 +442,54 @@ def show(shape, params=None, *, views="3d", annotate=True, check=True, nodes=Fal
     if annotate or check:
         _side_text(fig, scene, overrides)
     fig.suptitle(title)
+    return fig
+
+
+def sweep(shape, name, values, params=None, *, check=True, resolution=20, columns=None,
+          backend="matplotlib"):
+    """A strip of 3D thumbnails, one per value of the parameter name, on one scale.
+
+    name is a parameter path such as "angle", "rod2.length" or a shared
+    Param's name; vector parameters take vector values. Each title shows
+    the value, in red with the first problem when check() fails. Returns
+    the figure. Nothing is solved.
+    """
+    import matplotlib.pyplot as plt
+
+    from .shapes import _leaves
+
+    if backend != "matplotlib":
+        raise ValueError('sweep draws with matplotlib only.')
+    base = shape.full(params)
+    known = dict(_leaves(base))
+    if name not in known:
+        raise KeyError(f"{shape.name} has no parameter {name!r}. Parameters: {sorted(known)}.")
+    values = list(values)
+    if not values:
+        raise ValueError("sweep needs at least one value.")
+    scenes = []
+    for value in values:
+        merged = dict(known)
+        merged[name] = value
+        scenes.append(_Scene(shape, merged, resolution, check, False, None, 5))
+    low = np.min([s.low for s in scenes], axis=0)
+    high = np.max([s.high for s in scenes], axis=0)
+    columns = columns or min(len(values), 5)
+    rows = -(-len(values) // columns)
+    fig = plt.figure(figsize=(3.2 * columns, 3.4 * rows))
+    for k, (value, scene) in enumerate(zip(values, scenes)):
+        ax = fig.add_subplot(rows, columns, k + 1, projection="3d")
+        _draw_parts_3d(ax, scene, label=False)
+        _frame_3d(ax, low, high)
+        ax.set_xticklabels([]), ax.set_yticklabels([]), ax.set_zticklabels([])
+        ax.set_xlabel(""), ax.set_ylabel(""), ax.set_zlabel("")
+        text = np.array2string(np.asarray(value, dtype=float), precision=3) \
+            if np.ndim(value) else f"{float(value):.4g}"
+        bad = scene.check is not None and not scene.check.ok
+        title = f"{name} = {text}" + ("\n" + scene.check.problems[0][:48] if bad else "")
+        ax.set_title(title, fontsize=8, color="tab:red" if bad else "black")
+    fig.suptitle(f"{shape.name}: sweep of {name}")
+    fig.tight_layout()
     return fig
 
 

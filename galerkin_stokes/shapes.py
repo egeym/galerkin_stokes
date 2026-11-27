@@ -124,6 +124,30 @@ def _copy(params):
     return Params({k: _copy(v) if isinstance(v, dict) else v for k, v in params.items()})
 
 
+def _extract_links(params, prefix=""):
+    """Replace Params in shape constructor values by their initial values.
+
+    Returns (plain values, {dotted path: Param}). In an assembly, every
+    part that links the same Param shares one parameter.
+    """
+    from .assembly import Expr, Param
+
+    plain, links = {}, {}
+    for key, value in dict(params).items():
+        path = f"{prefix}{key}"
+        if isinstance(value, Param):
+            links[path] = value
+            plain[key] = value.init
+        elif isinstance(value, Expr):
+            raise TypeError(f"{path}: shape parameters take a Param, not an expression.")
+        elif isinstance(value, dict):
+            plain[key], inner = _extract_links(value, path + ".")
+            links.update(inner)
+        else:
+            plain[key] = value
+    return plain, links
+
+
 # ---------------------------------------------------------------- base class
 
 
@@ -131,6 +155,9 @@ class Shape:
     """Named parameters, free/fixed bookkeeping, meshing and plotting."""
 
     def __init__(self, params, name=None):
+        params, links = _extract_links(params)
+        if links:
+            self.links = links
         self.defaults = _as_params(params)
         self.name = name or type(self).__name__
         self.fixed = frozenset()
@@ -182,6 +209,64 @@ class Shape:
         shape.__dict__.update(self.__dict__)
         shape.defaults = _copy(self.defaults)
         return shape
+
+    # Building assemblies; see galerkin_stokes.assembly.
+
+    def _assembly(self):
+        return self if getattr(self, "is_composite", False) else Composite([self])
+
+    def moved(self, offset):
+        """A copy moved by offset: a 3-vector of numbers or Params, or a vector Param."""
+        from .assembly import Op
+
+        return self._assembly()._derive([Op("move", "offset", offset=offset)])
+
+    def rotated(self, axis, angle):
+        """A copy rotated about axis ("x", "y", "z" or a vector) through the origin."""
+        from .assembly import Op, axis_vector
+
+        return self._assembly()._derive(
+            [Op("rotate", "angle", axis=axis_vector(axis), angle=angle)])
+
+    def at(self, position, axis=None, angle=0.0):
+        """A copy rotated about axis by angle (if given), then moved to position."""
+        shape = self if axis is None else self.rotated(axis, angle)
+        return shape.moved(position)
+
+    def mirrored(self, plane="xy"):
+        """The mirror image across a plane through the origin ("xy", "xz", "yz" or a normal).
+
+        The image has the opposite chirality; print(body) notes it.
+        """
+        from .assembly import Op, plane_normal
+
+        print("note: a mirror image has the opposite chirality.")
+        return self._assembly()._derive(
+            [Op("mirror", "normal", normal=plane_normal(plane))], parity=1)
+
+    def named(self, name):
+        """This shape as a part called name, for use in an assembly."""
+        assembly = self._assembly()
+        if len(assembly._entries) != 1:
+            raise ValueError("named() names a single part; for an assembly use "
+                             "Composite({name: part, ...}).")
+        return Composite({name: assembly})
+
+    def __add__(self, other):
+        if not isinstance(other, Shape):
+            return NotImplemented
+        return Composite([self, other])
+
+    def __radd__(self, other):
+        if isinstance(other, (int, float)) and other == 0:   # sum() starts from 0
+            return self._assembly()
+        return NotImplemented
+
+    def sweep(self, name, values, params=None, **options):
+        """A strip of thumbnails as one parameter takes each value; see bodyview.sweep."""
+        from .bodyview import sweep
+
+        return sweep(self, name, values, params, **options)
 
     # Conversions between the flat solver vector and named parameters.
 
@@ -728,15 +813,23 @@ def rotation(axis, angle):
 
 
 class Composite(Shape, Geometry):
-    """Rigidly connected parts, placed by parameter-dependent rigid transforms.
+    """A rigid assembly of disjoint parts, each a Surface placed by rotations and moves.
 
-    parts maps names to Surface objects. params holds the composite's own
-    parameters, such as separations and angles. place(p) returns a dict
-    {part name: (rotation matrix, translation)}; parts it omits stay where
-    their own maps put them. p holds the composite parameters and each
-    part's parameters under its name (p.rod1.length).
+    Build one from shapes with + and placement methods (see
+    galerkin_stokes.assembly), or pass the parts directly:
 
-    Two rods joined at a hinge:
+        Rod(3, 0.3) + Rod(2, 0.3).rotated("x", Param("angle", 0.6)).moved([0.8, 0, 2.5])
+        Composite([shape, other.moved([2, 0, 0])])        # parts named part0, part1
+        Composite({"body": shape, "arm": other.moved(...)})   # parts named by the keys
+
+    Nested assemblies flatten into one list of parts. Each part's own
+    parameters sit under its name (p.part1.length); Params get their own
+    names (see assembly.Param). Parts are not merged: they must not overlap.
+
+    The original interface still works: parts maps names to Surfaces,
+    params holds extra parameters, and place(p) returns {part name:
+    (rotation matrix, translation)}, applied after each part's own
+    placement steps:
 
         two_rods = Composite(
             {"rod1": Rod(4, 0.3), "rod2": Rod(3, 0.3)},
@@ -744,28 +837,161 @@ class Composite(Shape, Geometry):
             place=lambda p: {"rod2": (rotation([1, 0, 0], p.angle), p.separation)})
     """
 
-    def __init__(self, parts, params=None, place=None, *, name=None):
-        if not parts:
-            raise ValueError("A composite needs at least one part.")
-        params = dict(params or {})
-        clash = set(parts) & set(params)
-        if clash:
-            raise ValueError(f"Names {sorted(clash)} are used for both parts and parameters.")
-        self.parts = dict(parts)
-        for key, part in self.parts.items():
-            if not isinstance(part, Surface):
-                raise TypeError(f"Part {key!r} must be a Surface, got {type(part).__name__}.")
-            params[key] = part.full()
-        self.place = place or (lambda p: {})
-        super().__init__(params, name)
-        # Parts keep their own fixed parameters.
-        self.fixed = frozenset(f"{key}.{path}" for key, part in self.parts.items()
-                               for path in part.fixed)
-        self._layout()
-        self.degree = max(part.degree for part in self.parts.values())
-
     is_composite = True
     supports_jacobian = True
+
+    def __init__(self, parts, params=None, place=None, *, name=None):
+        if isinstance(parts, dict):
+            sources = list(parts.items())
+        elif isinstance(parts, (list, tuple)):
+            sources = [(None, item) for item in parts]
+        else:
+            sources = [(None, parts)]
+        if not sources:
+            raise ValueError("A composite needs at least one part.")
+        self._build(sources, dict(params or {}), place, [], name)
+
+    def _build(self, sources, top, place, post, name, entry_map=None, parity=0):
+        from .assembly import Entry
+
+        entries, part_values, carried, carried_fixed = [], {}, {}, set()
+        custom = place
+        for key, item in sources:
+            if isinstance(item, Composite):
+                if item._custom_place is not None:
+                    if len(sources) > 1:
+                        raise ValueError(
+                            "A composite with a place function cannot join an assembly; "
+                            "rebuild it with moved() and rotated().")
+                    custom = custom or item._custom_place
+                    post = list(item._post) + list(post)
+                    for path in item._top:
+                        top.setdefault(path, _get(item.defaults, path))
+                single = len(item._entries) == 1
+                for entry in item._entries:
+                    if key is None:
+                        renamed = entry
+                    elif single:
+                        renamed = entry.renamed(key, False)
+                    else:
+                        renamed = entry.renamed(f"{key}_{entry.name}", False)
+                    entries.append(renamed)
+                    own = {path[len(entry.name) + 1:] for path in item._param_paths()
+                           if path.startswith(entry.name + ".")}
+                    values = _drop(item.defaults[entry.name], own)
+                    fixed = {path[len(entry.name) + 1:] for path in item.fixed
+                             if path.startswith(entry.name + ".")} - own
+                    part_values[entry.uid] = (values, fixed)
+                for uid, path in item._paths.items():
+                    carried[uid] = _get(item.defaults, path)
+                    if path in item.fixed:
+                        carried_fixed.add(uid)
+            elif isinstance(item, Surface):
+                entry = Entry(item, name=key, auto=key is None)
+                entries.append(entry)
+                links = set(getattr(item, "links", {}))
+                part_values[entry.uid] = (_drop(item.full(), links), set(item.fixed) - links)
+            else:
+                raise TypeError(f"Parts must be shapes, got {type(item).__name__}.")
+        if entry_map is not None:
+            entries = [entry_map(entry) for entry in entries]
+        # Name the parts: explicit names stay, automatic ones count up.
+        names = [e.name for e in entries if not e.auto]
+        duplicate = {n for n in names if names.count(n) > 1}
+        if duplicate:
+            raise ValueError(f"Part names {sorted(duplicate)} are used twice.")
+        used, counter, named = set(names), 0, []
+        for entry in entries:
+            if entry.auto:
+                while f"part{counter}" in used:
+                    counter += 1
+                entry = entry.renamed(f"part{counter}", True)
+                used.add(entry.name)
+            named.append(entry)
+        entries = named
+        clash = {e.name for e in entries} & set(top)
+        if clash:
+            raise ValueError(f"Names {sorted(clash)} are used for both parts and parameters.")
+        for entry in entries:
+            if not isinstance(entry.surface, Surface):
+                raise TypeError(f"Part {entry.name!r} must be a Surface.")
+        if parity:
+            entries = [e.with_ops([], parity) for e in entries]
+
+        # Every Param gets one path: its own name, or its first use.
+        defaults = {key: value for key, value in top.items()}
+        for entry in entries:
+            defaults[entry.name] = _copy(part_values[entry.uid][0])
+        paths, params_by_uid, fixed = {}, {}, set()
+        for entry in entries:
+            values, part_fixed = part_values[entry.uid]
+            fixed |= {f"{entry.name}.{path}" for path in part_fixed}
+            uses = [(path, p) for path, p in getattr(entry.surface, "links", {}).items()]
+            roles = {}
+            for op in entry.ops:
+                for p in op.params:
+                    uses.append((op.role, p))
+            for role, p in uses:
+                if p.uid in paths:
+                    continue
+                if p.name is not None:
+                    if p.name in {e.name for e in entries}:
+                        raise ValueError(f"Param {p.name!r} has the name of a part.")
+                    if p.name in top:
+                        raise ValueError(f"Param {p.name!r} clashes with a parameter.")
+                    path = p.name
+                else:
+                    count = roles.get(role, 0)
+                    roles[role] = count + 1
+                    local = role if count == 0 else f"{role}{count + 1}"
+                    while local in defaults[entry.name]:
+                        count += 1
+                        local = f"{role}{count + 1}"
+                    path = f"{entry.name}.{local}"
+                paths[p.uid] = path
+                params_by_uid[p.uid] = p
+                value = carried.get(p.uid, p.init)
+                _set(defaults, path, value) if "." in path else defaults.__setitem__(path, value)
+                if p.uid in carried_fixed:
+                    fixed.add(path)
+        for op in post:
+            for p in op.params:
+                if p.uid not in paths:
+                    path = p.name or op.role
+                    paths[p.uid] = path
+                    params_by_uid[p.uid] = p
+                    defaults[path] = carried.get(p.uid, p.init)
+                    if p.uid in carried_fixed:
+                        fixed.add(path)
+
+        self._entries = entries
+        self._by_uid = {e.uid: e for e in entries}
+        self._paths = paths
+        self._params_by_uid = params_by_uid
+        self._top = [key for key in top]
+        self._custom_place = custom
+        self._post = list(post)
+        self.parts = {e.name: e.surface for e in entries}
+        self.place = custom or (lambda p: {})
+        Shape.__init__(self, _plain(defaults), name)
+        self.fixed = frozenset(fixed)
+        self._layout()
+        self.degree = max(e.surface.degree for e in entries)
+
+    def _param_paths(self):
+        return set(self._paths.values())
+
+    def _derive(self, ops=(), parity=0):
+        """A new assembly with ops appended to every part's placement."""
+        new = object.__new__(Composite)
+        if self._custom_place is not None:
+            new._build([(None, self)], {}, None, list(ops), self.name, parity=parity)
+        else:
+            new._build([(None, self)], {}, None, [], self.name,
+                       entry_map=lambda e: e.with_ops(ops, parity))
+        return new
+
+    # Geometry interface.
 
     def parameters(self, params):
         return np.asarray(self.flatten(self.full(params)), dtype=float)
@@ -784,24 +1010,151 @@ class Composite(Shape, Geometry):
         view._layout()
         return view
 
+    def _context(self, params):
+        return _AssemblyContext(self, params)
+
     def placements(self, params=None):
-        """Return {part name: (rotation, translation)} for every part."""
+        """Return {part name: (matrix, translation)} for every part.
+
+        The matrix is a rotation, or an improper one for mirrored parts.
+        """
         params = self.full(params)
+        context = self._context(params)
+        placed = self._placed(params)
+        return {entry.name: self._placement(entry, placed, context) for entry in self._entries}
+
+    def _placed(self, params):
         placed = self.place(params)
         unknown = set(placed) - set(self.parts)
         if unknown:
             raise KeyError(f"place() returned unknown parts {sorted(unknown)}.")
-        out = {}
-        for key in self.parts:
-            matrix, shift = placed.get(key, (jnp.eye(3), jnp.zeros(3)))
-            out[key] = (jnp.asarray(matrix, dtype=float), jnp.asarray(shift, dtype=float))
-        return out
+        return placed
+
+    def _placement(self, entry, placed, context):
+        matrix, shift = jnp.eye(3), jnp.zeros(3)
+        for op in entry.ops:
+            matrix, shift = op.apply(matrix, shift, context)
+        extra, offset = placed.get(entry.name, (jnp.eye(3), jnp.zeros(3)))
+        extra, offset = jnp.asarray(extra, dtype=float), jnp.asarray(offset, dtype=float)
+        matrix, shift = extra @ matrix, extra @ shift + offset
+        for op in self._post:
+            matrix, shift = op.apply(matrix, shift, context)
+        return matrix, shift
+
+    def _part_params(self, entry, params, context):
+        values = params[entry.name]
+        links = getattr(entry.surface, "links", {})
+        if not links:
+            return values
+        values = _copy(values)
+        for path, p in links.items():
+            _set(values, path, context.param(p))
+        return values
+
+    def _raw_points(self, entry, directions, params, context):
+        if entry.parity:
+            # A mirror reverses orientation; reflecting the sphere restores it.
+            directions = directions * jnp.array([1.0, 1.0, -1.0])
+        return entry.surface.fn(directions, self._part_params(entry, params, context))
 
     def part_points(self, directions, params, only=None):
+        params = self.full(params)
+        context = self._context(params)
+        placed = self._placed(params)
         out = {}
-        for key, (matrix, shift) in self.placements(params).items():
-            if only is not None and key != only:
+        for entry in self._entries:
+            if only is not None and entry.name != only:
                 continue
-            points = self.parts[key].fn(directions, params[key])
-            out[key] = points @ matrix.T + shift
+            matrix, shift = self._placement(entry, placed, context)
+            out[entry.name] = self._raw_points(entry, directions, params, context) @ matrix.T \
+                + shift
         return out
+
+    # Reading the assembly.
+
+    def __str__(self):
+        names = {uid: path for uid, path in self._paths.items()}
+        full = self.full()
+        lines = [f"{self.name}: {len(self._entries)} part{'s' if len(self._entries) > 1 else ''}"
+                 " (a rigid assembly; parts must not overlap)"]
+        for k, entry in enumerate(self._entries):
+            last = k == len(self._entries) - 1
+            branch, stem = ("└─ ", "   ") if last else ("├─ ", "│  ")
+            own = []
+            for path, value in _leaves(full[entry.name]):
+                full_path = f"{entry.name}.{path}"
+                if full_path in self._param_paths():
+                    continue
+                flag = " (fixed)" if full_path in self.fixed else ""
+                own.append(f"{path}={_format(value)}{flag}")
+            for path, p in getattr(entry.surface, "links", {}).items():
+                own.append(f"{path}=<{names[p.uid]}>")
+            lines.append(f"{branch}{entry.name}: {entry.surface.name}({', '.join(own)})")
+            for op in entry.ops:
+                lines.append(f"{stem}   {op.describe(names)}")
+            if entry.parity:
+                lines.append(f"{stem}   note: mirrored, so its chirality is reversed")
+        shared = [(path, self._params_by_uid[uid]) for uid, path in self._paths.items()]
+        if shared or self._top:
+            lines.append("parameters:")
+            for path, p in shared:
+                users = [e.name for e in self._entries
+                         if any(p.uid == q.uid for op in e.ops for q in op.params)
+                         or any(p.uid == q.uid for q in getattr(e.surface, "links", {}).values())]
+                flag = " (fixed)" if path in self.fixed else ""
+                lines.append(f"  {path} = {_format(_get(full, path))}{flag}  "
+                             f"used by {', '.join(users) or 'the assembly'}")
+            for key in self._top:
+                flag = " (fixed)" if key in self.fixed else ""
+                lines.append(f"  {key} = {_format(full[key])}{flag}  (place function)")
+        return "\n".join(lines)
+
+
+class _AssemblyContext:
+    """Evaluates placement expressions against one set of parameter values."""
+
+    _directions = None
+
+    def __init__(self, composite, params):
+        self.composite, self.params = composite, params
+
+    def param(self, p):
+        try:
+            path = self.composite._paths[p.uid]
+        except KeyError:
+            return jnp.asarray(p.init)
+        return jnp.asarray(_get(self.params, path), dtype=float)
+
+    def extent(self, uid, axis, side, count):
+        entry = self.composite._by_uid[uid]
+        if _AssemblyContext._directions is None:
+            k = np.arange(400) + 0.5
+            z = 1 - 2 * k / 400
+            phi = np.pi * (1 + 5**0.5) * k
+            r = np.sqrt(1 - z**2)
+            # Include the six axis directions, where shape maps put their tips.
+            _AssemblyContext._directions = np.vstack([
+                np.stack([r * np.cos(phi), r * np.sin(phi), z], 1), np.eye(3), -np.eye(3)])
+        points = self.composite._raw_points(entry, jnp.asarray(_AssemblyContext._directions),
+                                            self.params, self)
+        matrix, shift = jnp.eye(3), jnp.zeros(3)
+        for op in entry.ops[:count]:
+            matrix, shift = op.apply(matrix, shift, self)
+        along = (points @ matrix.T + shift) @ jnp.asarray(axis, dtype=float)
+        return jnp.max(along) if side == "high" else jnp.min(along)
+
+
+def _drop(params, paths):
+    """A copy of params without these dotted leaves."""
+    out = _copy(params)
+    for path in paths:
+        keys = path.split(".")
+        node = out
+        for key in keys[:-1]:
+            node = node[key]
+        node.pop(keys[-1], None)
+    return out
+
+
+def _plain(params):
+    return {k: _plain(v) if isinstance(v, dict) else v for k, v in params.items()}

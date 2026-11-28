@@ -1,7 +1,7 @@
 # galerkin_stokes user's guide
 
 This guide shows how to use the package. For a quick tour with saved
-outputs, open [getting_started.ipynb](getting_started.ipynb) first. The [README](README.md) explains how
+outputs, open [examples/getting_started.ipynb](examples/getting_started.ipynb) first. The [README](README.md) explains how
 it works and the math behind it.
 
 Every code block runs as written. They build on each other, so run them in
@@ -28,17 +28,18 @@ Contents
 You need Python 3.10 or newer.
 
 ```sh
-python -m pip install numpy scipy jax          # required
-python -m pip install numba matplotlib pytest  # optional: speed, plots, tests
+cd /path/to/galerkin_stokes
+python -m pip install -e .              # numpy, scipy, jax
+python -m pip install -e ".[all]"       # plus numba, matplotlib, ipywidgets, ipympl, pyvista, psutil
+python -m pip install -e ".[dev]"       # plus pytest and the notebook runners
+pytest -q                               # 141 tests, about 3 minutes, from any folder
 ```
 
-There is no pip package yet. Run your scripts from the `galerkin` folder, or
-add it to your path:
-
-```sh
-export PYTHONPATH=/path/to/galerkin_stokes:$PYTHONPATH
-pytest -q   # from the galerkin folder: 110 tests, about 3 minutes
-```
+Then import it from any folder. The extras are `numba` (faster assembly), `viz` (matplotlib plots),
+`notebook` (`interact()` and rotatable views), `pyvista`, `memory` (psutil)
+and `all`. The NumPy core imports without JAX; the shapes, optimizer,
+invariants and multi-part modules import JAX and turn on 64-bit floats.
+`galerkin_stokes.__version__` gives the version.
 
 Everything a script needs imports from the package itself:
 
@@ -987,7 +988,7 @@ Trust a result when all of these hold:
 
 ## 9. API reference
 
-### Shapes (`galerkin_stokes.shapes`)
+### Shapes (`galerkin_stokes.geometry`)
 
 | Name | Signature | Notes |
 |---|---|---|
@@ -1038,7 +1039,7 @@ and `print(body)` for the part tree.
 | `.tensors(params=None, origin="reaction", volume=None)` | Named tensors, as objectives see them |
 | `.forward(params)`, `.adjoint_gradient(state, weights)` | Low-level adjoint, for Σ W_ij dR_ij/dp without the full Jacobian |
 
-### Plots (`galerkin_stokes.visualize`)
+### Plots (`galerkin_stokes.viz`)
 
 | Name | Does |
 |---|---|
@@ -1052,7 +1053,7 @@ and `print(body)` for the part tree.
 | `irreducible_parts(T)` | Vector, deviator and septor parts of G or H, with norms |
 | `plot_glyph(tensor, backend="matplotlib")` | Directional glyph of a tensor of rank 1 to 4 |
 
-### Objectives (`galerkin_stokes.invariants`)
+### Objectives (`galerkin_stokes.optimization.invariants`)
 
 | Name | Does |
 |---|---|
@@ -1062,7 +1063,7 @@ and `print(body)` for the part tree.
 | `norm(T)` | Frobenius norm of any rank |
 | `DELTA`, `EPS` | Kronecker delta and Levi-Civita symbol, as operands |
 
-### Optimizer (`galerkin_stokes.optimizer`)
+### Optimizer (`galerkin_stokes.optimization`)
 
 | Name | Does |
 |---|---|
@@ -1075,7 +1076,7 @@ and `print(body)` for the part tree.
 | `OptimizationResult` | `.plot()` (compare with the start), `.show()`, `.plot_history()`, `.save(path)`, `OptimizationResult.load(path, geometry)` |
 | `MinGap`, `MaxExtension`, `Roughness`, `Proximal`, `ParameterPenalty` | Penalties. Subclass `Penalty` and define `build(optimizer)` for your own. |
 
-### Lower level (`galerkin_stokes.problem`, `galerkin_stokes.gauge`)
+### Lower level (`galerkin_stokes.solver.problem`, `galerkin_stokes.geometry.gauge`)
 
 `ResistanceProblem` and `ResistanceFunctional` are what `StokesOptimizer`
 builds on. `center_of_reaction`, `shift_origin`, `scale_resistance`,

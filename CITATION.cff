@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use galerkin_stokes in your research, please cite it as below."
+title: "galerkin_stokes: a Galerkin Stokes resistance solver and shape optimizer"
+type: software
+authors:
+  - family-names: Yamakoglu
+    given-names: Ege
+version: 0.1.0
+date-released: 2026-11-27
+license: BSD-3-Clause
+keywords:
+  - Stokes flow
+  - grand resistance matrix
+  - boundary integral method
+  - shape optimization

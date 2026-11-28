@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "galerkin_stokes"
+dynamic = ["version"]
+description = "Galerkin single-layer Stokes resistance solver and differentiable shape optimizer"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Ege Yamakoglu" }]
+requires-python = ">=3.10"
+keywords = ["Stokes flow", "resistance tensor", "boundary integral", "Galerkin",
+            "shape optimization", "microswimmers", "JAX"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: BSD License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "jax>=0.4.20",
+]
+
+[project.optional-dependencies]
+numba = ["numba>=0.58"]                  # compiled kernels for the NumPy solver
+viz = ["matplotlib>=3.7"]                # show(), compare(), traction and flow plots
+notebook = ["matplotlib>=3.7", "ipywidgets>=8", "ipympl>=0.9"]   # interact(), rotatable views
+pyvista = ["pyvista>=0.42"]              # backend="pyvista" 3D views
+memory = ["psutil"]                      # better cache sizing
+all = ["galerkin_stokes[numba,viz,notebook,pyvista,memory]"]
+dev = ["galerkin_stokes[viz,notebook]", "pytest>=7", "nbformat", "nbclient", "ipykernel"]
+
+[tool.setuptools.dynamic]
+version = { attr = "galerkin_stokes._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+galerkin_stokes = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

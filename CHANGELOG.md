@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to this project are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-11-27
+
+First packaged release.
+
+### Solver
+- Single-layer Galerkin solver for the 11×11 grand resistance matrix in
+  Kim–Karrila notation (A, B, C, G, H, M), with forward and adjoint
+  gradients and a block solve for multi-part bodies.
+- Optional Numba kernels and automatic cache sizing from available memory.
+
+### Shapes and assemblies
+- Sphere, Ellipsoid, Rod, Helix, RadialHarmonic and custom `Surface`s with
+  named, differentiable parameters.
+- CSG-like assemblies: `moved`, `rotated`, `at`, `mirrored`, `named`, `+`,
+  shared `Param`s and the `ring`, `array`, `chain` and `mirror` patterns.
+- Validity conditions for every shape: impossible shapes raise `ValueError`
+  at construction and whenever values change, and become optimizer
+  constraints.
+
+### Optimization
+- `StokesOptimizer` with covariant objectives (`contract`, `trace`, `norm`,
+  `det`, `eigenvalues`), penalties, bounds, constraints and automatic gauge
+  detection.
+
+### Visualization
+- `show`, `compare` and `sweep` body views with dimension lines and
+  rotation arrows for the free parameters; `interact` notebook sliders.
+- Traction, flow-field, resistance-structure, principal-axis and G/H
+  irreducible-part plots.
+
+### Packaging
+- `src/` layout with the `core`, `geometry`, `solver`, `optimization`,
+  `viz` and `legacy` subpackages. The earlier module paths
+  (`galerkin_stokes.shapes`, `galerkin_stokes.optimizer`, ...) still import.
+- `pyproject.toml` with the `numba`, `viz`, `notebook`, `pyvista`, `memory`,
+  `all` and `dev` extras; BSD-3-Clause license; `CITATION.cff`; `py.typed`.

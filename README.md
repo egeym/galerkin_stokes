@@ -8,11 +8,11 @@ There are three layers, each usable on its own:
 
 | Layer | What it is | Module |
 |---|---|---|
-| **Shapes** | Smooth surfaces with named parameters: `Sphere`, `Ellipsoid`, `Rod`, `Helix`, `RadialHarmonic`, your own `Surface`, and rigid `Composite` aggregates. Each one can plot, mesh and export STL. | `shapes.py` |
-| **StokesObject** | Solves for the 11×11 grand resistance matrix R, and optionally dR/dp exactly. | `solver.py`, `multipart.py` |
-| **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimizer.py`, `problem.py`, `invariants.py` |
+| **Shapes** | Smooth surfaces with named parameters: `Sphere`, `Ellipsoid`, `Rod`, `Helix`, `RadialHarmonic`, your own `Surface`, and rigid `Composite` aggregates. Each one can plot, mesh and export STL. | `geometry/` |
+| **StokesObject** | Solves for the 11×11 grand resistance matrix R, and optionally dR/dp exactly. | `solver/` |
+| **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimization/` |
 
-**New here? Open [getting_started.ipynb](getting_started.ipynb)** for a one-minute
+**New here? Open [examples/getting_started.ipynb](examples/getting_started.ipynb)** for a one-minute
 walkthrough with outputs, then the **[user's guide](USER_GUIDE.md)**, which walks through
 setup, shapes, solving, objectives, optimization and troubleshooting.
 
@@ -26,13 +26,18 @@ them.
 ## Install
 
 ```sh
-python -m pip install numpy scipy jax numba matplotlib   # numba and matplotlib are optional
-pytest -q                                                # 110 tests, about 3 minutes
+cd /path/to/galerkin_stokes
+python -m pip install -e .              # numpy, scipy, jax
+python -m pip install -e ".[all]"       # plus numba, matplotlib, ipywidgets, ipympl, pyvista, psutil
+python -m pip install -e ".[dev]"       # plus pytest and the notebook runners
+pytest -q                               # 141 tests, about 3 minutes, from any folder
 ```
 
-`galerkin_stokes` itself needs only NumPy and SciPy. The shapes, optimizer,
+The extras are `numba` (faster assembly), `viz` (matplotlib plots),
+`notebook` (`interact()` and rotatable views), `pyvista`, `memory` (psutil)
+and `all`. The NumPy core imports without JAX; the shapes, optimizer,
 invariants and multi-part modules import JAX and turn on 64-bit floats.
-Numba speeds up assembly and is used automatically when it is installed.
+`galerkin_stokes.__version__` gives the version.
 
 ---
 
@@ -406,33 +411,49 @@ close to the surface.
 - The connection's curvature, the SE(3) holonomy of shape cycles, is not
   computed yet.
 - Earlier interfaces still work. These are `optimize_shape`, `JaxGeometry`,
-  `SurfaceMapGeometry`, `galerkin_stokes.optimize` (now `problem`), and
+  `SurfaceMapGeometry`, `galerkin_stokes.optimize` (now `solver.problem`), and
   `harmonic_jacobian` (now `jacobian`). They live in `galerkin_stokes.legacy`.
   The keywords `StokesObject(shape_L=..., radius=..., surface=...)` warn and
   point to `geometry=`.
 
-## Module map
+## Layout
 
 ```
-galerkin_stokes/
-  solver.py        StokesObject: assembly, solve, Jacobian, forward/adjoint_gradient
-  multipart.py     block system for Composite shapes
-  geometry.py      Geometry interface, RadialHarmonicGeometry, SurfaceMapGeometry
-  shapes.py        named-parameter JAX shapes, Composite, check/mesh/STL
-  bodyview.py      Shape.show(), compare() and sweep(): annotated, solve-free views
-  assembly.py      Param, placement steps, ring/array/chain/mirror patterns
-  jax_geometry.py  JaxGeometry: any JAX map with a flat parameter vector
-  affine.py        affine modes, AffineConfiguration, kim_karrila_tensors
-  harmonics.py     real spherical harmonics and sphere rules
-  problem.py       ResistanceProblem (quantities, symmetry), volume moments,
-                   center of reaction, force-free tensors, resistance_tensors
-  legacy.py        optimize_shape, JaxGeometry, SurfaceMapGeometry
-  optimize.py      alias of problem.py for old scripts
-  invariants.py    Covariant wrappers, contract/norm/trace/det/eigenvalues
-  gauge.py         radial rotation generators, parity, relabelling detection
-  optimizer.py     StokesOptimizer, penalties, automatic gauge detection
-  visualize.py     StokesFlow (traction, velocity, pressure), physics plots,
-                   irreducible parts of G and H
-  kernels.py       optional Numba kernels
-  memory.py        free-memory probing for cache sizing
+pyproject.toml, LICENSE (BSD-3-Clause), CITATION.cff, CHANGELOG.md
+README.md, USER_GUIDE.md
+examples/getting_started.ipynb
+tests/                     pytest suite
+src/galerkin_stokes/
+  __init__.py              the public API: from galerkin_stokes import ...
+  core/
+    harmonics.py           real spherical harmonics and sphere rules
+    affine.py              affine modes, AffineConfiguration, kim_karrila_tensors
+    kernels.py             optional Numba kernels
+    memory.py              free-memory probing for cache sizing
+  geometry/
+    base.py                Geometry interface, RadialHarmonicGeometry, SurfaceMapGeometry
+    shapes.py              named-parameter JAX shapes, Composite, validity, check/mesh/STL
+    assembly.py            Param, placement steps, ring/array/chain/mirror patterns
+    gauge.py               radial rotation generators, parity, relabelling detection
+    jax_geometry.py        JaxGeometry: any JAX map with a flat parameter vector
+  solver/
+    stokes.py              StokesObject: assembly, solve, Jacobian, forward/adjoint_gradient
+    multipart.py           block system for Composite shapes
+    problem.py             ResistanceProblem (quantities, symmetry), volume moments,
+                           center of reaction, force-free tensors, resistance_tensors
+  optimization/
+    optimizer.py           StokesOptimizer, penalties, automatic gauge detection
+    invariants.py          Covariant wrappers, contract/norm/trace/det/eigenvalues
+  viz/
+    bodyview.py            show(), compare(), sweep(): annotated, solve-free views
+    interactive.py         interact() sliders, rotate/pan/zoom hints
+    physics.py             StokesFlow (traction, velocity, pressure), physics plots,
+                           irreducible parts of G and H
+  legacy/                  optimize_shape, JaxGeometry, SurfaceMapGeometry, harmonic_helix
 ```
+
+The module paths from before the subpackages still import, as aliases of
+the same modules: `galerkin_stokes.shapes` is `galerkin_stokes.geometry.shapes`,
+`galerkin_stokes.optimizer` is `galerkin_stokes.optimization.optimizer`,
+`galerkin_stokes.visualize` is `galerkin_stokes.viz.physics`, and
+`galerkin_stokes.optimize` is `galerkin_stokes.solver.problem`.

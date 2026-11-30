@@ -8,7 +8,7 @@ There are three layers, each usable on its own:
 
 | Layer | What it is | Module |
 |---|---|---|
-| **Shapes** | Smooth surfaces with named parameters: `Sphere`, `Ellipsoid`, `Rod`, `Helix`, `RadialHarmonic`, your own `Surface`, and rigid `Composite` aggregates. Each one can plot, mesh and export STL. | `geometry/` |
+| **Shapes** | Smooth surfaces with named parameters: `Sphere`, `Ellipsoid`, `Rod`, `Helix`, `HelicalRibbon`, `RadialHarmonic`, your own `Surface`, and rigid `Composite` aggregates. Each one can plot, mesh and export STL. | `geometry/` |
 | **StokesObject** | Solves for the 11×11 grand resistance matrix R, and optionally dR/dp exactly. | `solver/` |
 | **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimization/` |
 

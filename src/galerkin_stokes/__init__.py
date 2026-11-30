@@ -44,8 +44,8 @@ _EAGER = [
     "njit", "product_sphere_rule",
 ]
 _lazy_getattr, _lazy_dir, _LAZY_NAMES = lazy(__name__, {
-    "geometry.shapes": ("Composite", "Ellipsoid", "Helix", "Params", "RadialHarmonic", "Rod",
-                        "Sphere", "Surface", "rotation"),
+    "geometry.shapes": ("Composite", "Ellipsoid", "HelicalRibbon", "Helix", "Params",
+                        "RadialHarmonic", "Rod", "Sphere", "Surface", "rotation"),
     "geometry.assembly": ("Param", "array", "chain", "mirror", "ring"),
     "optimization.optimizer": ("MaxExtension", "MinGap", "OptimizationResult",
                                "ParameterPenalty", "Penalty", "Proximal", "Roughness",

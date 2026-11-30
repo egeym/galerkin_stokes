@@ -8,7 +8,8 @@ vectors:
     rod.params                  # Params(length=4.0, radius=0.3)
     StokesObject(geometry=rod, response_L=6).solve({"length": 5.0})
 
-Primitives are Sphere, Ellipsoid, Rod, Helix and RadialHarmonic. Surface
+Primitives are Sphere, Ellipsoid, Rod, Helix, HelicalRibbon and
+RadialHarmonic. Surface
 wraps your own map fn(directions, p), where p is a Params with attribute
 access (p.length). Each primitive is a Geometry, so StokesObject solves it
 directly, with the shape Jacobian from JAX. Composite places several
@@ -218,6 +219,16 @@ class Shape:
         """[(description, margin)] for full Params p; valid when every margin > 0."""
         return []
 
+    def touch_ratio(self, p):
+        """check() flags points closer in space than this times their distance along the surface.
+
+        A quarter suits round cross-sections; flat shapes override it.
+        """
+        return 0.25
+
+    def _touch_ratios(self, full):
+        return {self.name: self.touch_ratio(full)}
+
     def validity(self, params=None):
         """[(description, margin)] at params, as floats. Every margin must be positive."""
         return [(text, float(margin)) for text, margin in self.conditions(self.full(params))]
@@ -382,6 +393,7 @@ class Shape:
         parts = {name: np.asarray(points) for name, points in
                  self.part_points(jnp.asarray(directions), full).items()}
         problems, gaps = [f"{self.name}: impossible, {text}." for text in broken], {}
+        ratios = self._touch_ratios(full)
         meshes, locations, closest = {}, [], {}
         for name, points in parts.items():
             if not np.all(np.isfinite(points)):
@@ -396,10 +408,12 @@ class Shape:
             spacing = _node_spacing(points, part_faces)
             # Points that are close in space but far apart along the surface
             # mean the surface meets itself. Across a thin tube the ratio is
-            # 2 / pi, so a quarter is safely below any valid surface. Only
-            # pairs closer than a mesh spacing are candidates.
-            pairs, distance, along = _close_pairs(points, part_faces, spacing)
-            touching = distance < 0.25 * along
+            # 2 / pi, so a quarter is safely below any valid surface; flat
+            # parts such as a ribbon lower it (touch_ratio). Only pairs closer
+            # than a mesh spacing are candidates.
+            ratio = ratios.get(name, 0.25)
+            pairs, distance, along = _close_pairs(points, part_faces, spacing, ratio)
+            touching = distance < ratio * along
             # Self-overlap: just inside the surface, a simple body has winding
             # number one; where the surface passes through itself it has two.
             normals = np.zeros_like(points)
@@ -582,12 +596,12 @@ def _node_spacing(points, faces):
     return spacing
 
 
-def _close_pairs(points, faces, spacing):
+def _close_pairs(points, faces, spacing, ratio=0.25):
     """Node pairs closer than both spacings: (pairs, distance, distance along the mesh).
 
-    The mesh distance is only searched up to four times the largest
-    candidate distance, which is all the touching test needs; farther
-    pairs get infinity.
+    The mesh distance is only searched up to the largest candidate distance
+    over ratio, which is all the touching test needs; farther pairs get
+    infinity.
     """
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import dijkstra
@@ -605,7 +619,8 @@ def _close_pairs(points, faces, spacing):
     length = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
     graph = coo_matrix((length, (edges[:, 0], edges[:, 1])), shape=(len(points),) * 2).tocsr()
     sources, row = np.unique(pairs[:, 0], return_inverse=True)
-    table = dijkstra(graph, directed=False, indices=sources, limit=4.0001 * distance.max())
+    table = dijkstra(graph, directed=False, indices=sources,
+                     limit=1.0001 * distance.max() / ratio)
     return pairs, distance, table[row, pairs[:, 1]]
 
 
@@ -834,6 +849,23 @@ def _fibonacci(count):
 _HELIX_OFFSETS = jnp.linspace(-jnp.pi, jnp.pi, 129)
 
 
+def _helix_frame(u, p, handedness):
+    """Centerline point, normal and binormal at u in [-1, 1] along a helix of p.turns turns.
+
+    The centerline is (helix_radius cos t, helix_radius sin t, pitch t / 2 pi) with
+    t = handedness pi turns u, so z grows with u for either handedness.
+    """
+    t = handedness * jnp.pi * p.turns * u
+    b = p.pitch / (2 * jnp.pi)
+    center = jnp.stack([p.helix_radius * jnp.cos(t), p.helix_radius * jnp.sin(t),
+                        handedness * b * t], axis=1)
+    speed = jnp.sqrt(p.helix_radius**2 + b**2)
+    tangent = jnp.stack([-p.helix_radius * jnp.sin(t), p.helix_radius * jnp.cos(t),
+                         jnp.full_like(t, b * handedness)], axis=1) / speed
+    normal = jnp.stack([-jnp.cos(t), -jnp.sin(t), jnp.zeros_like(t)], axis=1)
+    return center, normal, jnp.cross(tangent, normal)
+
+
 def _helix_conditions(p):
     """The tube must stay inside its centerline's curvature and clear the next turn."""
     b = p.pitch / (2 * jnp.pi)
@@ -885,15 +917,7 @@ class Helix(Surface):
 
         def fn(d, p):
             u = d[:, 2]
-            t = handedness * jnp.pi * p.turns * u
-            b = p.pitch / (2 * jnp.pi)
-            center = jnp.stack([p.helix_radius * jnp.cos(t), p.helix_radius * jnp.sin(t),
-                                handedness * b * t], axis=1)
-            speed = jnp.sqrt(p.helix_radius**2 + b**2)
-            tangent = jnp.stack([-p.helix_radius * jnp.sin(t), p.helix_radius * jnp.cos(t),
-                                 jnp.full_like(t, b * handedness)], axis=1) / speed
-            normal = jnp.stack([-jnp.cos(t), -jnp.sin(t), jnp.zeros_like(t)], axis=1)
-            binormal = jnp.cross(tangent, normal)
+            center, normal, binormal = _helix_frame(u, p, handedness)
             scale = (p.tube_radius * _rod_profile(u, m))[:, None]
             return center + scale * (d[:, :1] * normal + d[:, 1:2] * binormal)
 
@@ -901,6 +925,165 @@ class Helix(Surface):
                               "tube_radius": tube_radius},
                          degree=min(2 * m + 2, MAX_DEGREE_HINT), name=name,
                          conditions=_helix_conditions, dimensions=_helix_dimensions)
+
+
+_RIBBON_ORIENTATIONS = {"radial": 0.0, "flat": math.pi / 2}
+_RIBBON_TWIST_SAMPLES = jnp.linspace(-1.0, 1.0, 17)
+
+
+def _section_extent(p, along, across, offset):
+    """Largest reach of the ribbon's rectangle along a direction (along, across).
+
+    along and across are its components on the centerline normal and binormal.
+    The rectangle's axes are those of HelicalRibbon at section angles phi from
+    offset + angle - twist / 2 to offset + angle + twist / 2.
+    """
+    phi = offset + p.angle + p.twist * _RIBBON_TWIST_SAMPLES[:, None] / 2
+    thick = jnp.abs(-along * jnp.sin(phi) + across * jnp.cos(phi))
+    wide = jnp.abs(along * jnp.cos(phi) + across * jnp.sin(phi))
+    return p.thickness / 2 * thick + p.width / 2 * wide
+
+
+def _ribbon_conditions(p, offset):
+    """The rectangle must stay inside the centerline's curvature and clear the next turn."""
+    b = p.pitch / (2 * jnp.pi)
+    curvature_radius = (p.helix_radius**2 + b**2) / p.helix_radius
+    # Reach toward the axis, over every cross-section orientation along the ribbon.
+    reach = jnp.max(_section_extent(p, jnp.ones(1), jnp.zeros(1), offset))
+    # Closest approach to the next turn: the gap between centerline points one turn
+    # apart, less what each rectangle reaches along the line joining them. Distances
+    # do not depend on where along the helix or on handedness, so use t = 0.
+    step = 2 * jnp.pi + _HELIX_OFFSETS
+    speed = jnp.sqrt(p.helix_radius**2 + b**2)
+    gap = jnp.stack([p.helix_radius * (jnp.cos(step) - 1), p.helix_radius * jnp.sin(step),
+                     b * step], axis=1)
+    apart = jnp.linalg.norm(gap, axis=1)
+    unit = gap / apart[:, None]
+
+    def frame(t):
+        tangent = jnp.stack([-p.helix_radius * jnp.sin(t), p.helix_radius * jnp.cos(t),
+                             jnp.full_like(t, b)], axis=1) / speed
+        normal = jnp.stack([-jnp.cos(t), -jnp.sin(t), jnp.zeros_like(t)], axis=1)
+        return normal, jnp.cross(tangent, normal)
+
+    here = frame(jnp.zeros_like(step))
+    there = frame(step)
+    reach_here = _section_extent(p, jnp.sum(unit * here[0], 1), jnp.sum(unit * here[1], 1),
+                                 offset)
+    reach_there = _section_extent(p, jnp.sum(unit * there[0], 1),
+                                  jnp.sum(unit * there[1], 1), offset)
+    clearance = jnp.min(1 - (reach_here + reach_there) / apart)
+    return [("helix_radius > 0", p.helix_radius), ("pitch > 0", p.pitch),
+            ("turns > 0", p.turns), ("width > 0", p.width), ("thickness > 0", p.thickness),
+            ("ribbon stays inside the centerline radius of curvature",
+             1 - reach / curvature_radius),
+            ("ribbon clears the next turn (width or thickness too large for the pitch)",
+             jnp.where(p.turns > 1, clearance, 1.0))]
+
+
+def _ribbon_dimensions(p, offset):
+    R, pitch, turns = float(p.helix_radius), float(p.pitch), float(p.turns)
+    w, h = float(p.width), float(p.thickness)
+    # Section at the middle of the ribbon, drawn as if angle = 0: one side runs
+    # radially across the centerline, the other runs along z.
+    radial, axial = ("thickness", "width") if offset else ("width", "thickness")
+    across, up = (h, w) if offset else (w, h)
+    out = [("helix_radius", np.zeros(3), np.array([R, 0, 0])),
+           (radial, np.array([R - across / 2, 0, up]), np.array([R + across / 2, 0, up])),
+           (axial, np.array([R + across / 2 + h, 0, -up / 2]),
+            np.array([R + across / 2 + h, 0, up / 2])),
+           ("turns", np.array([0, 0, pitch * turns / 2 + up + w]), None)]
+    if turns >= 1:
+        x = R + across / 2 + 2.5 * h
+        out.append(("pitch", np.array([x, 0, 0]), np.array([x, 0, pitch])))
+    return out
+
+
+class HelicalRibbon(Surface):
+    """Flat strip of rectangular cross-section wound along a helix, with flat-cut ends.
+
+    The centerline is the same as Helix: (helix_radius cos t, helix_radius sin t,
+    pitch t / 2 pi) for |t| <= pi turns, axis along z, handedness +1 (right) or
+    -1 (left). The surface is a loft: a width x thickness rectangle with rounded
+    edges, swept along the centerline and carried smoothly by its Frenet frame.
+    orientation picks which way the wide face looks:
+
+        "radial"  the width points straight out from the helix axis (along
+                  minus the centerline normal), so the wide faces look along
+                  the axis: a helicoidal band, like a flat-wire spring.
+        "flat"    the width lies on the cylinder (along the binormal), so the
+                  wide faces look toward and away from the axis: a coiled strip.
+
+    angle is a further rotation of the rectangle about the tangent from that
+    orientation (angle = pi / 2 turns one into the other), and twist adds
+    twist * u / 2 at u in [-1, 1], so twist radians from one end to the other.
+    angle and twist are parameters, so the optimizer can turn the section.
+
+    The map is analytic in the direction, so the solve converges spectrally.
+    With u = d_z along the ribbon and v = q_m(u) (d_x, d_y) as in Rod, so that
+    |v|**2 = 1 - u**(2 m), the point on the cross-section is
+
+        (thickness / 2, width / 2) * v / S,   S**(2 n) = v_x**(2 n) + v_y**(2 n) + u**(2 m).
+
+    Along the ribbon u**(2 m) is negligible and the cross-section is the
+    superellipse |2 x / thickness|**(2 n) + |2 y / width|**(2 n) = 1, so n
+    sets how square the edges are (n = 1 is an ellipse). Near the ends the
+    cross-section shrinks with the Rod profile 1 - u**(2 m), which gives a
+    flat cut across the width whose rim is rounded over about
+    arc length / (2 m); m = "auto" makes that about one thickness. The
+    u**(2 m) term keeps S positive at the end faces, where the last sliver of
+    the cross-section turns elliptic. With n = 1 and width = thickness the
+    ribbon is exactly Helix with tube_radius = width / 2. Larger n and m
+    give sharper edges and flatter ends; thin ribbons and large n or m need
+    a higher quadrature_order and response_L.
+    """
+
+    def __init__(self, helix_radius=1.0, pitch=2.0, turns=2.0, width=0.6, thickness=0.2,
+                 angle=0.0, twist=0.0, *, orientation="radial", handedness=1, n=3,
+                 m="auto", name=None):
+        if handedness not in (1, -1):
+            raise ValueError("handedness must be +1 or -1.")
+        if orientation not in _RIBBON_ORIENTATIONS:
+            raise ValueError(f"orientation must be one of {sorted(_RIBBON_ORIENTATIONS)}, "
+                             f"got {orientation!r}.")
+        offset = _RIBBON_ORIENTATIONS[orientation]
+        sizes = (helix_radius, pitch, turns, width, thickness)
+        if min(float(value) for value in sizes) <= 0:
+            raise ValueError("A helical ribbon needs helix_radius, pitch, turns, width and"
+                             " thickness > 0.")
+        arc = float(turns) * math.hypot(2 * math.pi * float(helix_radius), float(pitch))
+        m = _auto_m(arc, thickness) if m == "auto" else int(m)
+        n = int(n)
+        if m < 1 or n < 1:
+            raise ValueError("m and n must be positive integers.")
+        self.m, self.n, self.handedness, self.orientation = m, n, handedness, orientation
+
+        def fn(d, p):
+            u = d[:, 2]
+            center, normal, binormal = _helix_frame(u, p, handedness)
+            q = _rod_profile(u, m)
+            vx, vy = q * d[:, 0], q * d[:, 1]
+            S = (vx ** (2 * n) + vy ** (2 * n) + u ** (2 * m)) ** (1 / (2 * n))
+            phi = (offset + p.angle + p.twist * u / 2)[:, None]
+            # phi = 0 ("radial"): width points out from the axis (-normal), thickness
+            # along the binormal. The pair turns rigidly about the tangent by phi.
+            wide_axis = -jnp.cos(phi) * normal - jnp.sin(phi) * binormal
+            thick_axis = -jnp.sin(phi) * normal + jnp.cos(phi) * binormal
+            return (center + (p.thickness / 2 * vx / S)[:, None] * thick_axis
+                    + (p.width / 2 * vy / S)[:, None] * wide_axis)
+
+        super().__init__(fn, {"helix_radius": helix_radius, "pitch": pitch, "turns": turns,
+                              "width": width, "thickness": thickness, "angle": angle,
+                              "twist": twist},
+                         degree=min(max(2 * m + 2, 2 * n), MAX_DEGREE_HINT), name=name,
+                         conditions=lambda p: _ribbon_conditions(p, offset),
+                         dimensions=lambda p: _ribbon_dimensions(p, offset))
+
+    def touch_ratio(self, p):
+        # Across a flat strip the two faces are thickness apart in space but up to
+        # width + thickness apart along the surface (or the other way round on edge).
+        width, thickness = float(p.width), float(p.thickness)
+        return min(0.25, 0.5 * min(width, thickness) / (width + thickness))
 
 
 class RadialHarmonic(Surface):
@@ -1116,6 +1299,11 @@ class Composite(Shape, Geometry):
             out += [(f"{entry.name}: {text}", margin)
                     for text, margin in entry.surface.conditions(values)]
         return out
+
+    def _touch_ratios(self, full):
+        context = self._context(full)
+        return {entry.name: entry.surface.touch_ratio(self._part_params(entry, full, context))
+                for entry in self._entries}
 
     def _derive(self, ops=(), parity=0):
         """A new assembly with ops appended to every part's placement."""

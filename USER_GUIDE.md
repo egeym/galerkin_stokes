@@ -46,8 +46,8 @@ Everything a script needs imports from the package itself:
 ```python
 import numpy as np
 from galerkin_stokes import (
-    Sphere, Ellipsoid, Rod, Helix, RadialHarmonic, Surface, Composite, rotation,
-    StokesObject, StokesOptimizer, OptimizationResult,
+    Sphere, Ellipsoid, Rod, Helix, HelicalRibbon, RadialHarmonic, Surface, Composite,
+    rotation, StokesObject, StokesOptimizer, OptimizationResult,
     MinGap, MaxExtension, Roughness, Proximal, ParameterPenalty,
     covariant, contract, trace, norm, det, eigenvalues, DELTA, EPS,
     irreducible_parts, plot_glyph, Param, ring, array, chain, mirror,
@@ -120,11 +120,47 @@ sphere = Sphere(radius=1.0)
 ellipsoid = Ellipsoid(axes=(1.5, 1.0, 0.7))
 rod = Rod(length=4.0, radius=0.4)              # along z, smooth analytic end caps
 helix = Helix(helix_radius=1.0, pitch=2.5, turns=1.5, tube_radius=0.2, handedness=1)
+ribbon = HelicalRibbon(helix_radius=1.0, pitch=2.0, turns=2, width=0.6, thickness=0.12)
 blob = RadialHarmonic(shape_L=3, radius=1.0)   # radius + sum c_lm Y_lm, 15 coefficients
 
 print(rod.describe())   # every parameter, with fixed ones marked
 print(rod.free_names)   # ['length', 'radius']
 ```
+
+### Helical ribbon
+
+`HelicalRibbon` is a loft: a `width` × `thickness` rectangle swept along the
+same centerline as `Helix`, carried smoothly by the helix frame, with ends cut
+flat across the width. `orientation` says which way the wide face looks:
+
+| `orientation` | Width points | Looks like |
+|---|---|---|
+| `"radial"` (default) | straight out from the helix axis | a flat-wire spring, wide faces looking along the axis |
+| `"flat"` | along the cylinder, roughly along the axis | a coiled paper strip lying on a cylinder |
+
+```python
+band = HelicalRibbon(helix_radius=1.0, pitch=2.0, turns=2, width=0.6, thickness=0.12)
+strip = HelicalRibbon(1.0, 2.0, 2, 0.6, 0.12, orientation="flat")
+twisted = HelicalRibbon(1.0, 2.0, 1, 0.6, 0.12, twist=np.pi)   # half a turn end to end
+print(band.free_names)
+# ['angle', 'helix_radius', 'pitch', 'thickness', 'turns', 'twist', 'width']
+```
+
+Every parameter is named and differentiable. `angle` rotates the rectangle
+about the centerline on top of `orientation` (`angle=pi/2` turns one into the
+other), and `twist` turns it by that many radians from one end to the other,
+so the optimizer can rotate the section. `band.fix("angle", "twist")` keeps
+the section where you put it.
+
+The solver needs a smooth surface, so the corners are rounded. The section is
+the superellipse `|2x/thickness|^(2n) + |2y/width|^(2n) = 1`. The default
+`n=3` gives a rectangle with slightly rounded edges, and a larger `n` gives
+sharper edges. The ends use Rod's analytic profile, so the flat cut has a rim
+rounded over about `arc length / (2m)`. `m="auto"` makes that about one
+thickness, and a larger `m` gives flatter ends. With `n=1` and
+`width == thickness`, the ribbon is exactly `Helix(tube_radius=width/2)`.
+Sharp edges, flat ends and thin strips all need a higher `quadrature_order`
+and `response_L`, so check convergence by raising both.
 
 ### Fixing and setting parameters
 
@@ -159,6 +195,7 @@ failing silently later:
 | `Ellipsoid` | every semi-axis `> 0` |
 | `Rod` | `length > 0`, `radius > 0` |
 | `Helix` | all sizes `> 0`; `tube_radius` below the centerline's radius of curvature `(r² + b²)/r`; with more than one turn, the tube clears the next turn |
+| `HelicalRibbon` | all sizes `> 0`; the rectangle's reach toward the axis stays below the centerline's radius of curvature; with more than one turn, the rectangles of neighbouring turns clear each other (checked for every section angle that `angle` and `twist` produce) |
 | `RadialHarmonic` | the radius stays positive in every direction |
 | `Composite` | every part's conditions, prefixed with the part name |
 
@@ -996,6 +1033,7 @@ Trust a result when all of these hold:
 | `Ellipsoid` | `Ellipsoid(axes=(1, 1, 1))` | Semi-axes along x, y and z |
 | `Rod` | `Rod(length=4.0, radius=0.5, m="auto")` | Along z. `m` sets how flat the sides are. |
 | `Helix` | `Helix(helix_radius=1.0, pitch=2.0, turns=2.0, tube_radius=0.2, handedness=1, m="auto")` | Axis along z |
+| `HelicalRibbon` | `HelicalRibbon(helix_radius=1.0, pitch=2.0, turns=2.0, width=0.6, thickness=0.2, angle=0.0, twist=0.0, orientation="radial", handedness=1, n=3, m="auto")` | Rectangular loft along a helix, flat ends. `n`: edge sharpness, `m`: end flatness |
 | `RadialHarmonic` | `RadialHarmonic(shape_L=4, radius=1.0, coefficients=None)` | `shape_modes` lists the (ℓ, m) order |
 | `Surface` | `Surface(fn, params, degree=4, name=None)` | `fn(d, p)` maps unit directions to points |
 | `Composite` | `Composite(parts, params=None, place=None, name=None)` | Rigid aggregate of Surfaces |

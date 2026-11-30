@@ -4,6 +4,16 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Shapes and assemblies
+- `HelicalRibbon`: a rectangular loft along a helix with flat-cut ends.
+  Its parameters are `helix_radius`, `pitch`, `turns`, `width`, `thickness`,
+  `angle` and `twist`, and `orientation="radial"` or `"flat"` sets which way
+  the wide face looks. The section is a superellipse (edge sharpness `n`)
+  and the ends use Rod's analytic profile (flatness `m`).
+- `check()` no longer flags the two faces of a thin flat part as touching.
+
 ## [0.1.0] - 2026-11-27
 
 First packaged release.

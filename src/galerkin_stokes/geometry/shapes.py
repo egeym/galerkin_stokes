@@ -219,6 +219,16 @@ class Shape:
         """[(description, margin)] for full Params p; valid when every margin > 0."""
         return []
 
+    def radial_margins(self, p, directions, floor):
+        """[(part name, margins)] for star-shaped parts, else [].
+
+        Each margin is r(direction) - floor * mean radius at the given unit
+        directions, a JAX array that is affine in the shape's parameters.
+        StokesOptimizer keeps every margin >= 0 as an inequality
+        constraint, so SLSQP's trial points stay star-shaped.
+        """
+        return []
+
     def touch_ratio(self, p):
         """check() flags points closer in space than this times their distance along the surface.
 
@@ -1108,6 +1118,11 @@ class RadialHarmonic(Surface):
             dimensions=lambda p: [("radius", np.zeros(3), np.array([float(p.radius), 0, 0])),
                                   ("coefficients", np.array([0, 0, float(p.radius)]), None)])
 
+    def radial_margins(self, p, directions, floor):
+        """r(direction) - floor * radius, affine in radius and coefficients."""
+        basis = harmonics(np.asarray(directions, dtype=float), self.shape_modes, xp=jnp)
+        return [(self.name, (1 - floor) * p.radius + basis @ p.coefficients)]
+
 
 # ---------------------------------------------------------------- rigid aggregates
 
@@ -1298,6 +1313,16 @@ class Composite(Shape, Geometry):
             values = self._part_params(entry, p, context)
             out += [(f"{entry.name}: {text}", margin)
                     for text, margin in entry.surface.conditions(values)]
+        return out
+
+    def radial_margins(self, p, directions, floor):
+        """Every star-shaped part's margins at its placed parameters, named by part."""
+        context = self._context(p)
+        out = []
+        for entry in self._entries:
+            values = self._part_params(entry, p, context)
+            out += [(entry.name, margin) for _, margin in
+                    entry.surface.radial_margins(values, directions, floor)]
         return out
 
     def _touch_ratios(self, full):

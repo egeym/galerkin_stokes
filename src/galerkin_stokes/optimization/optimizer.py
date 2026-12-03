@@ -48,6 +48,7 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.optimize import minimize
 
+from galerkin_stokes.geometry.shapes import _fibonacci
 from galerkin_stokes.solver.problem import ResistanceProblem, _surface_maps
 from galerkin_stokes.solver.stokes import StokesObject
 
@@ -358,12 +359,24 @@ class StokesOptimizer:
     origin        "reaction" (default), "centroid", "solver" or a 3-vector.
     gauge         "auto" freezes detected gauge directions, None keeps all.
     response_L    density resolution; solver_options go to StokesObject.
+    radius_floor  star-shaped parts (RadialHarmonic) keep
+                  r(theta, phi) >= radius_floor * radius on radius_grid, as a
+                  linear inequality constraint. It is linear in the
+                  parameters, so every SLSQP trial point satisfies it and
+                  the line search no longer lands on shapes with r <= 0.
+                  None turns it off. Default 0.05.
+    radius_grid   unit directions where the floor is imposed: None (default)
+                  uses the solver's quadrature nodes and the 600 directions
+                  of the shape's own validity check, an integer n uses n
+                  Fibonacci directions plus the six axis directions, "quadrature" only the solver's
+                  nodes, or pass an (n, 3) array.
     verbose       print what the run decides and one line per iteration.
     """
 
     def __init__(self, geometry, objective, *, maximize=False, penalties=(), constraints=(),
                  bounds=None, volume="initial", origin="reaction", gauge="auto",
-                 response_L=5, solver_options=None, gauge_tolerance=1e-3, verbose=True):
+                 response_L=5, solver_options=None, gauge_tolerance=1e-3,
+                 radius_floor=0.05, radius_grid=None, verbose=True):
         self.geometry = geometry
         self.objective = objective
         self.maximize = maximize
@@ -384,6 +397,11 @@ class StokesOptimizer:
         self.problem = ResistanceProblem(self.solver, objective,
                                          constraints=[c for c, _ in self.constraints],
                                          volume=self.volume, origin=origin)
+        if radius_floor is not None and not 0 <= radius_floor < 1:
+            raise ValueError("radius_floor is a fraction of the mean radius in [0, 1), "
+                             "or None to turn the radius constraint off.")
+        self.radius_floor = radius_floor
+        self.radius_grid = radius_grid
         self.params0 = None
         self._penalty = None
         self.verbose = verbose
@@ -425,6 +443,53 @@ class StokesOptimizer:
         """(analytic, finite-difference) directional derivatives of the objective."""
         return self.problem.check_gradient(self.geometry.parameters(params), step=step,
                                            seed=seed)
+
+    def radius_directions(self):
+        """The unit directions where radius_floor is imposed, shape (n, 3)."""
+        grid = self.radius_grid
+        if grid is None:
+            grid = np.concatenate([np.asarray(self.solver.targets, dtype=float),
+                                   _fibonacci(600)])
+        elif isinstance(grid, str):
+            if grid != "quadrature":
+                raise ValueError('radius_grid is None, an integer, "quadrature" or an '
+                                 '(n, 3) array of directions.')
+            grid = np.asarray(self.solver.targets, dtype=float)
+        elif np.ndim(grid) == 0:
+            grid = _fibonacci(int(grid))
+        grid = np.asarray(grid, dtype=float).reshape(-1, 3)
+        return grid / np.linalg.norm(grid, axis=1)[:, None]
+
+    def radius_constraint(self, params=None):
+        """The radius floor as (matrix, offset, linear), or None without star-shaped parts.
+
+        The constraint is matrix @ p + offset >= 0 on the flat free
+        parameters: one row per part and direction, each r(direction) -
+        radius_floor * radius. linear is False when the parts' parameters
+        depend nonlinearly on the free ones (through links); the
+        constraint is then still imposed, but trial points are no longer
+        guaranteed to satisfy it.
+        """
+        geometry = self.geometry
+        if self.radius_floor is None:
+            return None
+        directions = self.radius_directions()
+        floor = float(self.radius_floor)
+
+        def margins(v):
+            parts = geometry.radial_margins(geometry.unflatten(v), directions, floor)
+            return jnp.concatenate([jnp.ravel(m) for _, m in parts]) if parts else None
+
+        p0 = jnp.asarray(geometry.parameters(params), dtype=float)
+        if margins(p0) is None:
+            return None
+        values = np.asarray(margins(p0))
+        matrix = np.asarray(jax.jacfwd(margins)(p0)).reshape(len(values), -1)
+        offset = values - matrix @ np.asarray(p0)
+        probe = np.asarray(p0) + 0.1 * np.random.default_rng(0).standard_normal(len(p0))
+        linear = np.allclose(np.asarray(margins(jnp.asarray(probe))), matrix @ probe + offset,
+                             rtol=1e-9, atol=1e-9 * max(np.abs(values).max(), 1.0))
+        return matrix, offset, linear, margins
 
     # Optimization.
 
@@ -542,6 +607,26 @@ class StokesOptimizer:
                 "type": "ineq", "fun": lambda p: np.asarray(margins(jnp.asarray(p))) - 1e-4,
                 "jac": lambda p: np.asarray(margin_jacobian(jnp.asarray(p)))})
             log(f"  {len(conditions)} shape validity condition(s) kept as constraints")
+        radius = self.radius_constraint(p0)
+        if radius is not None:
+            matrix, offset, linear, radial = radius
+            if linear:
+                scipy_constraints.append({"type": "ineq", "fun": lambda p: matrix @ p + offset,
+                                          "jac": lambda p: matrix})
+            else:
+                radial_jacobian = jax.jit(jax.jacfwd(radial))
+                radial = jax.jit(radial)
+                scipy_constraints.append({
+                    "type": "ineq", "fun": lambda p: np.asarray(radial(jnp.asarray(p))),
+                    "jac": lambda p: np.asarray(radial_jacobian(jnp.asarray(p)))})
+            log(f"  r(theta, phi) >= {self.radius_floor:g} * radius kept on "
+                f"{len(self.radius_directions())} directions as a "
+                + ("linear constraint, so trial shapes stay star-shaped" if linear else
+                   "constraint (nonlinear in the free parameters through links)"))
+            start = float(np.min(matrix @ p0 + offset))
+            if start < 0:
+                log(f"  warning: the start is below the radius floor (margin {start:.3g}); "
+                    f"trial shapes stay valid only once the floor is met")
         bounds = None
         if self.bounds:
             unknown = set(self.bounds) - set(names)

@@ -19,6 +19,13 @@ All notable changes to this project are listed here. The format follows
   SLSQP tries a shape that breaks a validity condition (such as a negative
   radius) or cannot be solved. Such trial points get a value worse than any
   seen, so the line search backs off; the log counts them.
+- `StokesOptimizer` keeps star-shaped parts (`RadialHarmonic`) at
+  r(θ, φ) ≥ `radius_floor` × radius on a grid of directions (`radius_grid`).
+  The constraint is linear in the radius and coefficients, so every SLSQP
+  trial point satisfies it, and runs that used to reject most of their
+  trial points as negative-radius shapes now reject none. The
+  default floor is 0.05; `radius_floor=None` turns it off. The back-off
+  stays as a safety net.
 
 ## [0.1.0] - 2026-11-27
 

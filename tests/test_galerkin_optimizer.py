@@ -145,14 +145,63 @@ def test_line_search_backs_off_from_impossible_trial_points(capsys):
     # negative radius somewhere and a Galerkin matrix that is not positive
     # definite. The run must back off from it instead of failing in Cholesky.
     coefficients = 0.05 * np.random.default_rng(0).standard_normal(15)
+    # The radius floor would keep it feasible, so turn it off to test the
+    # back-off itself, which stays as the safety net.
     blob = RadialHarmonic(shape_L=3, coefficients=coefficients).fix("radius")
     objective = covariant(lambda A, G: norm(G) / trace(A))
     optimizer = StokesOptimizer(blob, objective, maximize=True, response_L=3,
-                                penalties=[MaxExtension(2.0)], solver_options=FAST)
+                                penalties=[MaxExtension(2.0)], solver_options=FAST,
+                                radius_floor=None)
     result = optimizer.run(maxiter=3)
     assert "rejected as impossible or unsolvable" in capsys.readouterr().out
     assert all(margin > 0 for _, margin in blob.validity(result.params))
     assert np.isfinite(result.objective) and np.all(np.isfinite(result.history))
+
+
+def test_radius_floor_keeps_every_trial_point_star_shaped(capsys):
+    # Same run as above with the default floor: r >= 0.05 R is linear in the
+    # coefficients, so SLSQP's trial points satisfy it and none is rejected.
+    coefficients = 0.05 * np.random.default_rng(0).standard_normal(15)
+    blob = RadialHarmonic(shape_L=3, coefficients=coefficients).fix("radius")
+    objective = covariant(lambda A, G: norm(G) / trace(A))
+    optimizer = StokesOptimizer(blob, objective, maximize=True, response_L=3,
+                                penalties=[MaxExtension(2.0)], solver_options=FAST)
+    matrix, offset, linear, _ = optimizer.radius_constraint()
+    assert linear and matrix.shape == (len(optimizer.radius_directions()), 15)
+    tried = []
+    value = optimizer.problem.value
+    optimizer.problem.value = lambda p, *args: (tried.append(np.array(p)), value(p, *args))[1]
+    result = optimizer.run(maxiter=8)
+    out = capsys.readouterr().out
+    assert "linear constraint" in out and "rejected" not in out
+    assert len(tried) > 8
+    # Every point SLSQP tried, accepted or not, meets the floor.
+    assert min(np.min(matrix @ p + offset) for p in tried) >= -1e-10
+    assert min(margin for _, margin in blob.validity(result.params)) >= 0.05 - 1e-8
+
+
+def test_radius_floor_options():
+    blob = RadialHarmonic(shape_L=2)
+    optimizer = StokesOptimizer(blob, DRAG, response_L=2, solver_options=FAST,
+                                radius_grid=50)
+    assert optimizer.radius_directions().shape == (56, 3)       # plus the six axis points
+    matrix, offset, linear, _ = optimizer.radius_constraint()
+    # r - 0.05 R with r = R + sum c Y: the radius column is 0.95 everywhere.
+    column = blob.free_names.index("radius")
+    assert linear and np.allclose(matrix[:, column], 0.95) and np.allclose(offset, 0)
+    quadrature = StokesOptimizer(blob, DRAG, response_L=2, solver_options=FAST,
+                                 radius_grid="quadrature")
+    assert np.allclose(quadrature.radius_directions(), quadrature.solver.targets)
+    assert StokesOptimizer(blob, DRAG, response_L=2, solver_options=FAST,
+                           radius_floor=None).radius_constraint() is None
+    assert StokesOptimizer(Ellipsoid([1.0, 1.2, 0.8]), DRAG, response_L=2,
+                           solver_options=FAST).radius_constraint() is None
+    with pytest.raises(ValueError, match="radius_floor"):
+        StokesOptimizer(blob, DRAG, response_L=2, solver_options=FAST, radius_floor=1.5)
+    # Composite: one block of rows per star-shaped part, named by the part.
+    pair = RadialHarmonic(1).named("a") + Sphere(0.5).named("b").moved([0, 0, 3])
+    rows = pair.radial_margins(pair.full(None), np.eye(3), 0.1)
+    assert [name for name, _ in rows] == ["a"] and np.allclose(rows[0][1], 0.9)
 
 
 def test_result_save_load_and_history_plot(tmp_path):

@@ -454,16 +454,61 @@ class StokesOptimizer:
         sign = (-1.0 if self.maximize else 1.0) / scale
         penalty_sign = 1.0 / scale
 
+        conditions = geometry.conditions(geometry.unflatten(jnp.asarray(p0))) \
+            if hasattr(geometry, "conditions") else []
+        margins = jax.jit(lambda v: jnp.stack(
+            [jnp.asarray(m, dtype=float) for _, m in
+             geometry.conditions(geometry.unflatten(v))])) if conditions else None
+        # SLSQP may try points that break the validity constraints (its line
+        # search is not feasible) or whose surface touches itself, where the
+        # Galerkin matrix is not positive definite. Such points get a value
+        # worse than any seen, so the line search backs off instead of the
+        # run stopping in the Cholesky factorization.
+        rejected = {"count": 0, "worst": None, "last": None, "x": None}
+
+        def solvable(p):
+            if margins is not None and not np.all(np.asarray(margins(jnp.asarray(p))) > 0):
+                return False
+            try:
+                self.problem.value(p)
+            except np.linalg.LinAlgError:
+                return False
+            return True
+
         def fun(p):
+            if not solvable(p):
+                rejected["count"] += 1
+                worst, gradient = rejected["worst"], rejected["last"][1]
+                return worst + 1.0 + abs(worst), gradient
             value, gradient = self.problem.value(p), self.problem.gradient(p)
             extra, extra_gradient = penalty(jnp.asarray(p))
-            return (sign * value + penalty_sign * float(extra),
-                    sign * gradient + penalty_sign * np.asarray(extra_gradient))
+            out = (sign * value + penalty_sign * float(extra),
+                   sign * gradient + penalty_sign * np.asarray(extra_gradient))
+            rejected["worst"] = out[0] if rejected["worst"] is None \
+                else max(rejected["worst"], out[0])
+            rejected["last"], rejected["x"] = out, np.array(p, dtype=float)
+            return out
 
-        scipy_constraints = [
-            {"type": kind, "fun": lambda p, i=i: self.problem.value(p, i),
-             "jac": lambda p, i=i: self.problem.gradient(p, i)}
-            for i, (_, kind) in enumerate(self.constraints, start=1)]
+        def constraint(i, gradient=False):
+            # At a rejected point, repeat the last solvable value; fun's
+            # value already makes the line search back off.
+            last = {}
+
+            def evaluate(p):
+                if solvable(p):
+                    last["value"] = self.problem.value(p, i)
+                    last["gradient"] = self.problem.gradient(p, i)
+                return last["gradient"] if gradient else last["value"]
+
+            return evaluate
+
+        scipy_constraints = []
+        for i, (_, kind) in enumerate(self.constraints, start=1):
+            scipy_constraints.append({"type": kind, "fun": constraint(i),
+                                      "jac": constraint(i, gradient=True)})
+        fun(p0)
+        for item in scipy_constraints:
+            item["fun"](p0), item["jac"](p0)
         symmetry = self.problem.symmetry(p0)[0]
         invariant = bool(symmetry["rotation"] and symmetry["translation"])
         log(f"  objective is {'' if invariant else 'not '}invariant under rigid motions"
@@ -488,13 +533,8 @@ class StokesOptimizer:
             for row in gauge:
                 top = np.argsort(-np.abs(row))[:3]
                 log("    " + ", ".join(f"{row[k]:+.2f} {names[k]}" for k in top))
-        conditions = geometry.conditions(geometry.unflatten(jnp.asarray(p0))) \
-            if hasattr(geometry, "conditions") else []
         if conditions:
             # Keep every shape possible: each validity margin stays positive.
-            margins = jax.jit(lambda v: jnp.stack(
-                [jnp.asarray(m, dtype=float) for _, m in
-                 geometry.conditions(geometry.unflatten(v))]))
             margin_jacobian = jax.jit(jax.jacfwd(lambda v: jnp.stack(
                 [jnp.asarray(m, dtype=float) for _, m in
                  geometry.conditions(geometry.unflatten(v))])))
@@ -513,7 +553,13 @@ class StokesOptimizer:
         last = [p0.copy()]
 
         def record(p, *args):
+            # SLSQP calls back with each new trial point, before its line
+            # search has accepted it; skip the ones that cannot be solved.
             p = np.asarray(getattr(p, "x", p))
+            if not solvable(p):
+                log(f"  trial point {np.linalg.norm(p - last[0]):.2e} away is impossible "
+                    f"or unsolvable; backing off")
+                return
             history.append(self.problem.value(p))
             log(f"  iter {len(history) - 1:4d}  objective {history[-1]:+.6e}  "
                 f"step {np.linalg.norm(p - last[0]):.2e}  "
@@ -526,6 +572,9 @@ class StokesOptimizer:
                           constraints=scipy_constraints or (),
                           options={"maxiter": maxiter, **(options or {})}, callback=record)
         flat = np.asarray(result.x)
+        if not solvable(flat):
+            # Stopped (for example at maxiter) on a rejected trial point.
+            flat = rejected["x"]
         value, _, extra, _ = self.evaluate(flat)
         finer = StokesOptimizer(geometry, self.objective, constraints=self.constraints,
                                 volume=self.problem.volume, origin=self.origin, gauge=None,
@@ -533,6 +582,9 @@ class StokesOptimizer:
                                 solver_options=self.solver_options)
         finer.verbose = False
         finer_value = finer.problem.value(flat)
+        if rejected["count"]:
+            log(f"  {rejected['count']} trial point(s) rejected as impossible or unsolvable "
+                f"shapes; the line search backed off from them")
         log(f"  done in {time.perf_counter() - started:.1f} s: {result.message}. Objective "
             f"{value:.6g}; changes by {abs(finer_value - value) / max(abs(value), 1e-300):.1e} "
             f"at response_L {self.response_L + 2}")

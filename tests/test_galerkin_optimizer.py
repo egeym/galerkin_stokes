@@ -7,11 +7,12 @@ jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
 from galerkin_stokes import StokesObject  # noqa: E402
-from galerkin_stokes.optimization.invariants import covariant, trace  # noqa: E402
+from galerkin_stokes.optimization.invariants import covariant, norm, trace  # noqa: E402
 from galerkin_stokes.solver.problem import center_of_reaction, shift_origin  # noqa: E402
 from galerkin_stokes.optimization.optimizer import (  # noqa: E402
     MaxExtension, MinGap, Proximal, StokesOptimizer)
-from galerkin_stokes.geometry.shapes import Composite, Ellipsoid, Helix, Rod, Sphere, Surface, rotation  # noqa: E402,E501
+from galerkin_stokes.geometry.shapes import (  # noqa: E402
+    Composite, Ellipsoid, Helix, RadialHarmonic, Rod, Sphere, Surface, rotation)
 
 FAST = dict(source_cache_bytes=0, use_numba=False)
 DRAG = covariant(lambda A: trace(A))
@@ -137,6 +138,21 @@ def test_run_rejects_invalid_shapes_before_solving():
     pair = Sphere(1.0).named("a") + Sphere(1.0).named("b").moved([0.0, 0.0, 1.5])
     with pytest.raises(ValueError, match="overlap"):
         StokesOptimizer(pair, DRAG, response_L=2, solver_options=FAST).run(maxiter=1)
+
+
+def test_line_search_backs_off_from_impossible_trial_points(capsys):
+    # SLSQP's first step here is several units long, so its trial point has
+    # negative radius somewhere and a Galerkin matrix that is not positive
+    # definite. The run must back off from it instead of failing in Cholesky.
+    coefficients = 0.05 * np.random.default_rng(0).standard_normal(15)
+    blob = RadialHarmonic(shape_L=3, coefficients=coefficients).fix("radius")
+    objective = covariant(lambda A, G: norm(G) / trace(A))
+    optimizer = StokesOptimizer(blob, objective, maximize=True, response_L=3,
+                                penalties=[MaxExtension(2.0)], solver_options=FAST)
+    result = optimizer.run(maxiter=3)
+    assert "rejected as impossible or unsolvable" in capsys.readouterr().out
+    assert all(margin > 0 for _, margin in blob.validity(result.params))
+    assert np.isfinite(result.objective) and np.all(np.isfinite(result.history))
 
 
 def test_result_save_load_and_history_plot(tmp_path):

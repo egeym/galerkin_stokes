@@ -14,6 +14,12 @@ All notable changes to this project are listed here. The format follows
   and the ends use Rod's analytic profile (flatness `m`).
 - `check()` no longer flags the two faces of a thin flat part as touching.
 
+### Optimization
+- `StokesOptimizer.run` no longer stops with a Cholesky `LinAlgError` when
+  SLSQP tries a shape that breaks a validity condition (such as a negative
+  radius) or cannot be solved. Such trial points get a value worse than any
+  seen, so the line search backs off; the log counts them.
+
 ## [0.1.0] - 2026-11-27
 
 First packaged release.

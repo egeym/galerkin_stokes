@@ -41,19 +41,44 @@ and `all`. The NumPy core imports without JAX; the shapes, optimizer,
 invariants and multi-part modules import JAX and turn on 64-bit floats.
 `galerkin_stokes.__version__` gives the version.
 
-Everything a script needs imports from the package itself:
+The package is split into subpackages, one per job:
+
+| Subpackage | Holds |
+|---|---|
+| `galerkin_stokes.geometry` | the shape parameterizations (`Sphere`, `Ellipsoid`, `Rod`, `Helix`, `HelicalRibbon`, `RadialHarmonic`, `Surface`, `Composite`, `rotation`), `Param` and the `ring`, `array`, `chain`, `mirror` patterns |
+| `galerkin_stokes.solver` | `StokesObject`, `ResistanceProblem` and the multipart block solve |
+| `galerkin_stokes.optimizer` | `StokesOptimizer`, `OptimizationResult` |
+| `galerkin_stokes.optimizer.penalties` | `MinGap`, `MaxExtension`, `Sobolev`, `Proximal`, `ParameterPenalty`, `Penalty` |
+| `galerkin_stokes.optimizer.objectives` | `covariant`, `contract`, `trace`, `norm`, `det`, `eigenvalues`, `DELTA`, `EPS` |
+| `galerkin_stokes.viz` | `show`, `compare`, `sweep`, `interact`, `StokesFlow`, `irreducible_parts`, `plot_glyph` |
+| `galerkin_stokes.core` | spherical harmonics, quadrature, affine modes |
+| `galerkin_stokes.legacy` | earlier interfaces |
+
+Use them through one handle, or import from the subpackage that owns a name:
 
 ```python
 import numpy as np
-from galerkin_stokes import (
-    Sphere, Ellipsoid, Rod, Helix, HelicalRibbon, RadialHarmonic, Surface, Composite,
-    rotation, StokesObject, StokesOptimizer, OptimizationResult,
-    MinGap, MaxExtension, Roughness, Proximal, ParameterPenalty,
-    covariant, contract, trace, norm, det, eigenvalues, DELTA, EPS,
-    irreducible_parts, plot_glyph, Param, ring, array, chain, mirror,
-)
 import matplotlib.pyplot as plt
+import galerkin_stokes as gs
+from galerkin_stokes.geometry import (
+    Sphere, Ellipsoid, Rod, Helix, HelicalRibbon, RadialHarmonic, Surface, Composite,
+    rotation, Param, ring, array, chain, mirror,
+)
+from galerkin_stokes.solver import StokesObject
+from galerkin_stokes.optimizer import StokesOptimizer, OptimizationResult
+from galerkin_stokes.optimizer.penalties import (MinGap, MaxExtension, Sobolev, Proximal,
+                                                 ParameterPenalty)
+from galerkin_stokes.optimizer.objectives import (covariant, contract, trace, norm, det,
+                                                  eigenvalues, DELTA, EPS)
+from galerkin_stokes.viz import irreducible_parts, plot_glyph
 ```
+
+`gs.optimizer.penalties.Sobolev` and `Sobolev` above are the same class.
+VS Code (Pylance) and Jupyter show each name's signature and docstring on
+hover and in completions through either form. The older flat imports
+(`from galerkin_stokes import Rod, StokesOptimizer, ...`) and module paths
+(`galerkin_stokes.optimization`, `galerkin_stokes.shapes`) still work, so
+existing scripts run unchanged; they are just not listed by tab completion.
 
 Importing the shapes or the optimizer turns on JAX 64-bit floats. The rest of
 your program then uses 64-bit floats too.
@@ -272,7 +297,7 @@ Placement arguments can be numbers, which are constants, or `Param`s, which
 are optimized:
 
 ```python
-from galerkin_stokes import Param, ring, array, chain, mirror
+from galerkin_stokes.geometry import Param, ring, array, chain, mirror
 
 two_rods = Composite({
     "rod1": Rod(3.0, 0.3),
@@ -682,14 +707,14 @@ the elapsed time. Pass `verbose=False` to silence it.
 **Bounds** are given by parameter name, using `free_names`. Parameters you
 leave out are unbounded.
 
-**Penalties** are added to the objective, or subtracted when maximizing. Each
-one has a `weight`.
+**Penalties** (`galerkin_stokes.optimizer.penalties`) are added to the objective,
+or subtracted when maximizing. Each one has a `weight`.
 
 | Penalty | Penalizes |
 |---|---|
 | `MinGap(gap, weight)` | Composite parts closer than `gap` (needs two or more parts) |
 | `MaxExtension(r_max, weight)` | Surface points farther than `r_max` from the shape's mean point |
-| `Roughness(weight, s=2)` | High harmonic coefficients, for `RadialHarmonic` shapes |
+| `Sobolev(weight, s=2)` | High harmonic coefficients (the Hˢ seminorm), for `RadialHarmonic` shapes. `Roughness` is the old name. |
 | `Proximal(weight, reference=None)` | Distance from the start, or from `reference` |
 | `ParameterPenalty(fn, weight)` | Any JAX function of the named parameters |
 
@@ -1006,7 +1031,7 @@ Trust a result when all of these hold:
 | `Unknown bounds [...]` | A bounds key isn't in `free_names` (for example a fixed parameter). |
 | `ShapeCheck: problems found` from `run()` | The starting shape touches itself or its parts overlap. Change the start. |
 | `MinGap needs a Composite with at least two parts` | Use `MaxExtension` for single shapes. |
-| `Roughness needs a shape with harmonic coefficients` | Use it with `RadialHarmonic` shapes or composites of them. |
+| `Sobolev needs a shape with harmonic coefficients` | Use it with `RadialHarmonic` shapes or composites of them. |
 | A warning about parts close to contact | Parts are within two node spacings. Raise `MinGap`, or the result isn't reliable. |
 
 ### When the optimizer stalls
@@ -1091,7 +1116,7 @@ and `print(body)` for the part tree.
 | `irreducible_parts(T)` | Vector, deviator and septor parts of G or H, with norms |
 | `plot_glyph(tensor, backend="matplotlib")` | Directional glyph of a tensor of rank 1 to 4 |
 
-### Objectives (`galerkin_stokes.optimization.invariants`)
+### Objectives (`galerkin_stokes.optimizer.objectives`)
 
 | Name | Does |
 |---|---|
@@ -1101,7 +1126,7 @@ and `print(body)` for the part tree.
 | `norm(T)` | Frobenius norm of any rank |
 | `DELTA`, `EPS` | Kronecker delta and Levi-Civita symbol, as operands |
 
-### Optimizer (`galerkin_stokes.optimization`)
+### Optimizer (`galerkin_stokes.optimizer`)
 
 | Name | Does |
 |---|---|
@@ -1112,14 +1137,15 @@ and `print(body)` for the part tree.
 | `.check_gradient(params, step=1e-6)` | `(analytic, finite_difference)` along random directions |
 | `.gauge_report(params)` | `(fractions, directions, gauge)` |
 | `OptimizationResult` | `.plot()` (compare with the start), `.show()`, `.plot_history()`, `.save(path)`, `OptimizationResult.load(path, geometry)` |
-| `MinGap`, `MaxExtension`, `Roughness`, `Proximal`, `ParameterPenalty` | Penalties. Subclass `Penalty` and define `build(optimizer)` for your own. |
+| `penalties.MinGap`, `.MaxExtension`, `.Sobolev`, `.Proximal`, `.ParameterPenalty` | Penalties. Subclass `penalties.Penalty` and define `build(optimizer)` for your own. |
+| `gauge.gauge_directions(geometry, solver, params)` | The gauge detection behind `gauge_report` |
 
 ### Lower level (`galerkin_stokes.solver.problem`, `galerkin_stokes.geometry.gauge`)
 
 `ResistanceProblem` and `ResistanceFunctional` are what `StokesOptimizer`
 builds on. `center_of_reaction`, `shift_origin`, `scale_resistance`,
 `force_free_tensors` and `kim_karrila_tensors` transform a raw `R` yourself.
-`galerkin_stokes.gauge` has the exact rotation and relabeling tools for
+`galerkin_stokes.geometry.gauge` has the exact rotation and relabeling tools for
 radial shapes. The README's [How it works](README.md#how-it-works) section
 explains all of these.
 

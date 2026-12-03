@@ -1,7 +1,7 @@
 """Earlier interfaces, kept working for existing scripts.
 
-New code should use the shapes (Rod, Surface, Composite, ...) with
-StokesObject and StokesOptimizer, all importable from galerkin_stokes.
+New code should use the shapes in galerkin_stokes.geometry (Rod, Surface,
+Composite, ...) with solver.StokesObject and optimizer.StokesOptimizer.
 
 * optimize_shape and ShapeOptimizationResult: the first, radial-focused
   optimizer. StokesOptimizer supersedes it.

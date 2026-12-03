@@ -1,31 +1,44 @@
 """Galerkin Stokes resistance solver and shape optimizer.
 
-Everything a typical script needs is importable from here:
+Import the package once and reach everything through its subpackages:
 
-    from galerkin_stokes import Rod, Composite, rotation, StokesObject
-    from galerkin_stokes import StokesOptimizer, MinGap, covariant, contract, trace
+    import galerkin_stokes as gs
+    from galerkin_stokes.optimizer.objectives import covariant, trace
 
-    rod = Rod(length=4.0, radius=0.3)
-    R = StokesObject(geometry=rod, response_L=6).solve()
+    rod = gs.geometry.Rod(length=4.0, radius=0.3)
+    R = gs.solver.StokesObject(geometry=rod, response_L=6).solve()
 
-The NumPy core (StokesObject, RadialHarmonicGeometry, affine tools) loads
-on import. Names that need JAX (shapes, optimizer, invariants) or
-matplotlib (plots) load the first time you use them, so the core works
-without them installed.
+    @covariant
+    def chirality(B, A, C):
+        return trace(B) ** 2 / (trace(A) * trace(C))
+
+    opt = gs.optimizer.StokesOptimizer(rod, chirality, maximize=True,
+                                       penalties=[gs.optimizer.penalties.Sobolev(1e-3)])
 
 Subpackages:
-    core          spherical harmonics and quadrature, affine modes, Numba kernels, memory
-    geometry      Geometry interface; Sphere, Rod, Helix, ..., Composite, Param, patterns
-    solver        StokesObject; multipart block solve; ResistanceProblem
-    optimization  StokesOptimizer, penalties; covariant objectives
-    viz           show/compare/sweep, interact, traction/flow/resistance plots
-    legacy        earlier interfaces: optimize_shape, JaxGeometry, harmonic_helix
+    core       spherical harmonics and quadrature, affine modes, Numba kernels, memory
+    geometry   the shape parameterizations: Sphere, Ellipsoid, Rod, Helix, HelicalRibbon,
+               RadialHarmonic, Surface, Composite; Param and the ring, array, chain,
+               mirror patterns; the Geometry interface
+    solver     StokesObject; ResistanceProblem; the multipart block solve
+    optimizer  StokesOptimizer; optimizer.penalties; optimizer.objectives; optimizer.gauge
+    viz        show, compare, sweep, interact; StokesFlow; traction, flow and resistance plots
+    legacy     earlier interfaces: optimize_shape, JaxGeometry, harmonic_helix
 
-Module paths from before the subpackages (galerkin_stokes.shapes,
-galerkin_stokes.optimizer, ...) still import; see _compat.py.
+The NumPy core (core, geometry.Geometry, solver.StokesObject) loads on
+import. Everything that needs JAX (shapes, optimizer, ResistanceProblem)
+or matplotlib (viz) loads the first time you use it, so the core works
+without them installed.
+
+Older scripts keep working: the flat names (from galerkin_stokes import
+Rod, StokesOptimizer, ...) and the old module paths (galerkin_stokes.shapes,
+galerkin_stokes.optimization, ...) still resolve; see _compat.py. They are
+just no longer listed by dir() or tab completion.
 """
 
-from galerkin_stokes import _compat
+from typing import TYPE_CHECKING
+
+from galerkin_stokes import _compat, core, geometry, solver
 from galerkin_stokes._lazy import lazy
 from galerkin_stokes._version import __version__
 from galerkin_stokes.core import (FALLBACK_CACHE_BYTES, AffineConfiguration, affine_modes,
@@ -35,27 +48,30 @@ from galerkin_stokes.core import (FALLBACK_CACHE_BYTES, AffineConfiguration, aff
 from galerkin_stokes.geometry import Geometry, RadialHarmonicGeometry, SurfaceMapGeometry
 from galerkin_stokes.solver import StokesObject
 
+if TYPE_CHECKING:   # static imports so editors see the subpackages and their docstrings
+    from galerkin_stokes import legacy, optimizer, viz
+
 _compat.install()
 
-_EAGER = [
-    "AffineConfiguration", "FALLBACK_CACHE_BYTES", "Geometry", "RadialHarmonicGeometry",
-    "StokesObject", "SurfaceMapGeometry", "affine_modes", "auto_cache_bytes",
-    "available_memory_bytes", "coordinate_products", "harmonics", "kim_karrila_tensors",
-    "njit", "product_sphere_rule",
-]
-_lazy_getattr, _lazy_dir, _LAZY_NAMES = lazy(__name__, {
+# Flat names from before the subpackages: they resolve, but dir() lists only
+# the subpackages so tab completion stays short.
+_FLAT = {
     "geometry.shapes": ("Composite", "Ellipsoid", "HelicalRibbon", "Helix", "Params",
                         "RadialHarmonic", "Rod", "Sphere", "Surface", "rotation"),
     "geometry.assembly": ("Param", "array", "chain", "mirror", "ring"),
-    "optimization.optimizer": ("MaxExtension", "MinGap", "OptimizationResult",
-                               "ParameterPenalty", "Penalty", "Proximal", "Roughness",
-                               "StokesOptimizer"),
-    "optimization.invariants": ("DELTA", "EPS", "Covariant", "contract", "covariant", "det",
-                                "eigenvalues", "norm", "trace"),
+    "optimizer.core": ("OptimizationResult", "StokesOptimizer"),
+    "optimizer.penalties": ("MaxExtension", "MinGap", "ParameterPenalty", "Penalty",
+                            "Proximal", "Roughness", "Sobolev"),
+    "optimizer.objectives": ("DELTA", "EPS", "Covariant", "contract", "covariant", "det",
+                             "eigenvalues", "norm", "trace"),
     "solver.problem": ("ResistanceProblem",),
     "viz.physics": ("StokesFlow", "irreducible_parts", "plot_glyph"),
     "viz.interactive": ("interact",),
-}, _EAGER)
+}
+SUBPACKAGES = ("core", "geometry", "legacy", "optimizer", "solver", "viz")
+_lazy_getattr, _lazy_dir, _PUBLIC = lazy(
+    __name__, _FLAT, eager=("__version__",), submodules=SUBPACKAGES,
+    hidden=[name for names in _FLAT.values() for name in names])
 
 
 def __getattr__(name):
@@ -69,4 +85,4 @@ def __dir__():
     return _lazy_dir()
 
 
-__all__ = ["__version__", *_EAGER, *_LAZY_NAMES]
+__all__ = ["__version__", *_PUBLIC]

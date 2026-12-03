@@ -6,6 +6,20 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Package layout
+- One handle, clear subpackages: `import galerkin_stokes as gs`, then
+  `gs.geometry` (shape parameterizations), `gs.solver`, `gs.optimizer`,
+  `gs.optimizer.penalties`, `gs.optimizer.objectives`, `gs.viz`.
+- `optimization/` is now `optimizer/`, split into `core` (StokesOptimizer,
+  OptimizationResult), `penalties`, `objectives` (was `invariants`) and
+  `gauge` (gauge_directions).
+- The `Roughness` penalty is now `Sobolev`; `Roughness` still works.
+- `dir(galerkin_stokes)` lists only the subpackages. Flat imports and the
+  old module paths (`galerkin_stokes.optimization`, `galerkin_stokes.shapes`,
+  ...) still work.
+- Every `__init__` has static imports for type checkers, so VS Code
+  (Pylance) completes the lazy names and shows their docstrings.
+
 ### Shapes and assemblies
 - `HelicalRibbon`: a rectangular loft along a helix with flat-cut ends.
   Its parameters are `helix_radius`, `pitch`, `turns`, `width`, `thickness`,

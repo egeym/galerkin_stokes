@@ -40,7 +40,7 @@ from galerkin_stokes.core.affine import affine_modes
 from galerkin_stokes.geometry.gauge import radial_parity, relabeling_directions, rotate_radial, rotation_generators
 from galerkin_stokes.geometry.base import RadialHarmonicGeometry
 from galerkin_stokes.core.harmonics import harmonics
-from galerkin_stokes.optimization.invariants import affine_rotation, wrap
+from galerkin_stokes.optimizer.objectives import affine_rotation, wrap
 from galerkin_stokes.geometry.jax_geometry import JaxGeometry
 
 jax.config.update("jax_enable_x64", True)

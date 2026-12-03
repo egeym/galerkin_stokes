@@ -647,7 +647,7 @@ def irreducible_parts(tensor):
     "norms" with the Frobenius norm of each part. The deviator of a true
     tensor is a pseudotensor and vice versa.
     """
-    from galerkin_stokes.optimization.invariants import EPS
+    from galerkin_stokes.optimizer.objectives import EPS
 
     eps = np.asarray(EPS._array)
     T = np.asarray(tensor, dtype=float)

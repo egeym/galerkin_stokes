@@ -151,7 +151,7 @@ from scipy.spatial.transform import Rotation  # noqa: E402
 
 from galerkin_stokes.geometry.gauge import (  # noqa: E402
     radial_parity, relabeling_directions, rotate_radial, rotation_generators)
-from galerkin_stokes.optimization.invariants import (  # noqa: E402
+from galerkin_stokes.optimizer.objectives import (  # noqa: E402
     EPS, affine_rotation, contract, covariant, det, eigenvalues, norm, trace)
 from galerkin_stokes import affine_modes  # noqa: E402
 from galerkin_stokes.solver.problem import force_free_tensors  # noqa: E402

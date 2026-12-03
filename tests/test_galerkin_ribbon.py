@@ -9,8 +9,8 @@ jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
 from galerkin_stokes import HelicalRibbon, Helix, StokesObject  # noqa: E402
-from galerkin_stokes.optimization.invariants import covariant, trace  # noqa: E402
-from galerkin_stokes.optimization.optimizer import StokesOptimizer  # noqa: E402
+from galerkin_stokes.optimizer.objectives import covariant, trace  # noqa: E402
+from galerkin_stokes.optimizer import StokesOptimizer  # noqa: E402
 from galerkin_stokes.geometry.shapes import _fibonacci, _signed_volume  # noqa: E402
 
 FAST = dict(source_cache_bytes=0, use_numba=False)

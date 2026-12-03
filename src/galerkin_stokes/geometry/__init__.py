@@ -8,8 +8,18 @@
     jax_geometry  JaxGeometry, the earlier flat-vector JAX map (JAX)
 """
 
+from typing import TYPE_CHECKING
+
 from galerkin_stokes._lazy import lazy
 from galerkin_stokes.geometry.base import Geometry, RadialHarmonicGeometry, SurfaceMapGeometry
+
+if TYPE_CHECKING:   # static imports so editors see the names and their docstrings
+    from galerkin_stokes.geometry import assembly, base, gauge, jax_geometry, shapes
+    from galerkin_stokes.geometry.assembly import Param, array, chain, mirror, ring
+    from galerkin_stokes.geometry.jax_geometry import JaxGeometry
+    from galerkin_stokes.geometry.shapes import (Composite, Ellipsoid, HelicalRibbon, Helix,
+                                                 Params, RadialHarmonic, Rod, Sphere,
+                                                 Surface, rotation)
 
 _EAGER = ["Geometry", "RadialHarmonicGeometry", "SurfaceMapGeometry"]
 __getattr__, __dir__, _LAZY_NAMES = lazy(__name__, {
@@ -17,5 +27,5 @@ __getattr__, __dir__, _LAZY_NAMES = lazy(__name__, {
                "Rod", "Sphere", "Surface", "rotation"),
     "assembly": ("Param", "array", "chain", "mirror", "ring"),
     "jax_geometry": ("JaxGeometry",),
-}, _EAGER)
+}, _EAGER, submodules=("assembly", "base", "gauge", "jax_geometry", "shapes"))
 __all__ = _EAGER + _LAZY_NAMES

@@ -7,9 +7,9 @@ jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
 from galerkin_stokes import StokesObject  # noqa: E402
-from galerkin_stokes.optimization.invariants import covariant, norm, trace  # noqa: E402
+from galerkin_stokes.optimizer.objectives import covariant, norm, trace  # noqa: E402
 from galerkin_stokes.solver.problem import center_of_reaction, shift_origin  # noqa: E402
-from galerkin_stokes.optimization.optimizer import (  # noqa: E402
+from galerkin_stokes.optimizer import (  # noqa: E402
     MaxExtension, MinGap, Proximal, StokesOptimizer)
 from galerkin_stokes.geometry.shapes import (  # noqa: E402
     Composite, Ellipsoid, Helix, RadialHarmonic, Rod, Sphere, Surface, rotation)

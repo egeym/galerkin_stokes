@@ -1,4 +1,4 @@
-"""Rotation-invariant functionals built from covariant Cartesian tensors.
+"""Objectives: rotation-invariant functionals of covariant Cartesian tensors.
 
 Write an objective with the covariant decorator, and it receives each
 Kim-Karrila tensor as a Covariant wrapper instead of an array. A wrapper

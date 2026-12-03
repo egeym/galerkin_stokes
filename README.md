@@ -10,16 +10,31 @@ There are three layers, each usable on its own:
 |---|---|---|
 | **Shapes** | Smooth surfaces with named parameters: `Sphere`, `Ellipsoid`, `Rod`, `Helix`, `HelicalRibbon`, `RadialHarmonic`, your own `Surface`, and rigid `Composite` aggregates. Each one can plot, mesh and export STL. | `geometry/` |
 | **StokesObject** | Solves for the 11×11 grand resistance matrix R, and optionally dR/dp exactly. | `solver/` |
-| **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimization/` |
+| **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimizer/` |
 
 **New here? Open [examples/getting_started.ipynb](examples/getting_started.ipynb)** for a one-minute
 walkthrough with outputs, then the **[user's guide](USER_GUIDE.md)**, which walks through
 setup, shapes, solving, objectives, optimization and troubleshooting.
 
-Everything a script needs imports from the package itself:
-`from galerkin_stokes import Rod, Composite, rotation, StokesObject, StokesOptimizer, MinGap, covariant, contract, trace`.
-The NumPy core loads at once. Names that need JAX load the first time you use
-them.
+Import the package once and reach each part through its subpackage, or
+import names from the subpackage that owns them:
+
+```python
+import galerkin_stokes as gs
+
+gs.geometry.Rod, gs.geometry.Composite, gs.geometry.ring      # shape parameterizations
+gs.solver.StokesObject, gs.solver.ResistanceProblem           # solving
+gs.optimizer.StokesOptimizer                                  # optimizing
+gs.optimizer.penalties.Sobolev, gs.optimizer.penalties.MinGap # penalties
+gs.optimizer.objectives.trace, gs.optimizer.objectives.contract   # covariant objectives
+gs.viz.show, gs.viz.StokesFlow                                # pictures
+```
+
+The NumPy core loads at once. Names that need JAX or matplotlib load the
+first time you use them. Editors such as VS Code (Pylance) see every name and
+its docstring through these paths. The older flat imports
+(`from galerkin_stokes import Rod, StokesOptimizer, ...`) still work but are
+no longer listed by tab completion.
 
 ---
 
@@ -46,7 +61,8 @@ invariants and multi-part modules import JAX and turn on 64-bit floats.
 ### Shapes and solving
 
 ```python
-from galerkin_stokes import Rod, StokesObject
+from galerkin_stokes.geometry import Rod
+from galerkin_stokes.solver import StokesObject
 
 rod = Rod(length=4.0, radius=0.3)
 print(rod.describe())                       # parameters, marking the fixed ones
@@ -64,7 +80,7 @@ t["shape_metric"], t["origin_point"]        # center of reaction, plus force-fre
 Write your own shape as a JAX map from unit directions to points:
 
 ```python
-from galerkin_stokes import Surface
+from galerkin_stokes.geometry import Surface
 
 peanut = Surface(lambda d, p: d * (1 + p.bulge * d[:, 2:3] ** 2),
                  {"bulge": 0.4}, degree=4)
@@ -81,7 +97,7 @@ Assemble shapes with `+`, place them with `moved`, `rotated`, `at` and
 Param used in several places is one shared parameter.
 
 ```python
-from galerkin_stokes import Composite, Param, Rod, Sphere, ring, chain
+from galerkin_stokes.geometry import Composite, Param, Rod, Sphere, ring, chain
 
 two_rods = Composite({
     "rod1": Rod(3.0, 0.3),
@@ -109,7 +125,9 @@ placements the methods can't express. See the
 ### Optimizing
 
 ```python
-from galerkin_stokes import StokesOptimizer, MinGap, covariant, contract, trace
+from galerkin_stokes.optimizer import StokesOptimizer
+from galerkin_stokes.optimizer.objectives import covariant, contract, trace
+from galerkin_stokes.optimizer.penalties import MinGap
 
 @covariant
 def chirality(A, B, C):
@@ -329,13 +347,13 @@ treated as gauge, because orientation is a real design variable.
 ### 9. Penalties and constraints
 
 Penalties are added to the objective, and subtracted when maximizing. JAX
-differentiates all of them.
+differentiates all of them. They live in `galerkin_stokes.optimizer.penalties`.
 
 | Penalty | Formula | Acts on |
 |---|---|---|
 | `MaxExtension(r_max, w)` | Σ max(0, \|x − x̄\| − r_max)² | surface nodes (convex in x) |
 | `MinGap(gap, w)` | Σ max(0, gap − \|x_i − x_j\|)² between parts | composite surfaces |
-| `Roughness(w, s)` | Σ [ℓ(ℓ+1)]ˢ c_ℓm² | harmonic coefficients (s=1 area, s=2 bending proxy) |
+| `Sobolev(w, s)` | Σ [ℓ(ℓ+1)]ˢ c_ℓm² | harmonic coefficients (s=1 area, s=2 bending proxy); `Roughness` is the old name |
 | `Proximal(w, ref)` | \|p − p_ref\|² | flat parameters |
 | `ParameterPenalty(fn, w)` | fn(Params) | anything you write |
 
@@ -424,7 +442,7 @@ README.md, USER_GUIDE.md
 examples/getting_started.ipynb
 tests/                     pytest suite
 src/galerkin_stokes/
-  __init__.py              the public API: from galerkin_stokes import ...
+  __init__.py              import galerkin_stokes as gs; gs.geometry, gs.optimizer, ...
   core/
     harmonics.py           real spherical harmonics and sphere rules
     affine.py              affine modes, AffineConfiguration, kim_karrila_tensors
@@ -441,9 +459,11 @@ src/galerkin_stokes/
     multipart.py           block system for Composite shapes
     problem.py             ResistanceProblem (quantities, symmetry), volume moments,
                            center of reaction, force-free tensors, resistance_tensors
-  optimization/
-    optimizer.py           StokesOptimizer, penalties, automatic gauge detection
-    invariants.py          Covariant wrappers, contract/norm/trace/det/eigenvalues
+  optimizer/
+    core.py                StokesOptimizer, OptimizationResult
+    penalties.py           Penalty, MaxExtension, MinGap, Sobolev, Proximal, ParameterPenalty
+    objectives.py          Covariant wrappers, contract/norm/trace/det/eigenvalues
+    gauge.py               automatic gauge detection (gauge_directions)
   viz/
     bodyview.py            show(), compare(), sweep(): annotated, solve-free views
     interactive.py         interact() sliders, rotate/pan/zoom hints
@@ -454,6 +474,7 @@ src/galerkin_stokes/
 
 The module paths from before the subpackages still import, as aliases of
 the same modules: `galerkin_stokes.shapes` is `galerkin_stokes.geometry.shapes`,
-`galerkin_stokes.optimizer` is `galerkin_stokes.optimization.optimizer`,
+`galerkin_stokes.optimization` is `galerkin_stokes.optimizer`,
+`galerkin_stokes.invariants` is `galerkin_stokes.optimizer.objectives`,
 `galerkin_stokes.visualize` is `galerkin_stokes.viz.physics`, and
 `galerkin_stokes.optimize` is `galerkin_stokes.solver.problem`.

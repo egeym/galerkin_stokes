@@ -504,6 +504,38 @@ result = helix.check({"helix_radius": 0.5, "pitch": 0.5, "tube_radius": 0.4})
 print(result.ok, result.problems)   # impossible values are diagnosed, not raised
 ```
 
+### Symmetry of a shape
+
+`symmetry()` reports the rotation axes, mirror planes and inversion that a
+single surface respects. It tests the surface map itself, `x(g d) = g x(d) + b`,
+which is what the solver needs, about any center:
+
+```python
+star = RadialHarmonic(shape_L=6)         # set only coefficients with m divisible by 5
+report = star.symmetry(params)
+print(report)                            # C5 about axis (+0.000, +0.000, +1.000)
+report.principal.order, report.principal.center, report.chiral
+```
+
+It searches the principal axes of the surface's second moment, for rotations
+of order 2 to `max_order=12` and for continuous rotation (`order` is
+`math.inf`). Two limits:
+- **Shapes whose second moment is the same in every direction** (cubic or
+  icosahedral bodies, spheres) have no preferred axes, so only the coordinate
+  axes are tested.
+- **The extra axes of a body with N ≥ 3** (for example the two-fold axes of a
+  dihedral body) lie in a plane where every direction looks the same to the
+  second moment, so they can be missed.
+
+`report.group()` will return a symmetry group the solver can exploit; that part
+isn't implemented yet (`SymmetryGroup` in `galerkin_stokes.geometry.symmetry`
+is the interface).
+
+`StokesOptimizer.run()` checks the starting shape. If it is symmetric and the
+objective is invariant under rigid motions, the gradient keeps that symmetry,
+so the run never leaves that class of shapes. The log says so. Perturb the
+start to search all shapes.
+
 ---
 
 ## 4. Solving and reading tensors
@@ -530,8 +562,9 @@ Useful `StokesObject` options:
 | `response_L` | 5 | Harmonic degree of the traction density. This is the main accuracy knob. |
 | `quadrature_order` | `max(12, 2·max(degree, response_L) + 4)` | Quadrature order |
 | `viscosity` | 1 | Fluid viscosity |
-| `source_cache_bytes` | `"auto"` | Memory for cached kernel data, `0` to stream |
-| `use_numba` | auto | Compiled assembly when Numba is installed |
+| `source_cache_bytes` | `"auto"` | Memory for cached kernel data, `0` to stream. With the JAX backend on a GPU, `"auto"` means half the free GPU memory |
+| `backend` | `"auto"` | Who runs assembly and the shape-gradient contraction: JAX for every `Surface` (and Composite parts) on the default JAX device, a GPU if JAX sees one; Numba, then NumPy, otherwise. `"jax"`, `"numba"` or `"numpy"` force one. `solver.backend` reports the choice |
+| `use_numba` | auto | Compiled assembly when Numba is installed, for the Numba/NumPy path |
 
 ### Named tensors
 
@@ -757,6 +790,15 @@ can wander badly from an infeasible start.
 Choose the volume and origin with `volume="initial"` (the default), a number,
 or `None` to let size change freely, and with `origin="reaction"`,
 `"centroid"`, `"solver"` or a point.
+
+**Sobolev preconditioning.** For shapes with harmonic coefficients, such as
+`RadialHarmonic`, the optimizer works in the Hˢ Sobolev metric by default:
+it moves y with c_ℓm = (1 + ℓ(ℓ+1))^(−s/2) y_ℓm, so high-ℓ modes take
+smaller steps. This changes how the optimizer gets to the optimum, not
+which optimum it is; to make shapes smoother, use the `Sobolev` penalty.
+Set the order with `metric_s` (default 0.5) or turn it off with
+`metric=None`. Other parameters, and shapes without harmonic coefficients,
+are not rescaled. `run()` prints a line when the metric is active.
 
 ### Reading the result
 
@@ -1009,7 +1051,23 @@ Trust a result when all of these hold:
 
 - **The first solve is slow** because JAX compiles. Later solves are fast.
   `run()` reports the first-solve time separately.
-- **Install Numba.** It speeds up assembly.
+- **The JAX backend is the default** for shapes from `galerkin_stokes.geometry`.
+  It runs the assembly and the shape-gradient contraction as batched matrix
+  products, on a GPU when JAX sees one. A solve plus its full gradient is
+  several times faster than Numba on the CPU, and much faster on a GPU.
+  Install a CUDA build of JAX (`pip install "jax[cuda12]"`) to use an NVIDIA
+  GPU; `JAX_PLATFORMS=cpu` keeps everything on the CPU.
+- **Compiled kernels are cached on disk** in `~/.cache/galerkin_stokes/jax`,
+  so only the first run of a given shape and resolution pays for compiling
+  (about 25 s on a GPU at response_L 12, against under 2 s from the cache).
+  Set `GALERKIN_STOKES_COMPILATION_CACHE` to another folder, or to `off`.
+  Within a process, solvers with the same shape and resolution share their
+  compiled programs.
+- **Compile ahead:** `solver.precompile()` compiles a solver's programs in a
+  background thread, so they can be ready by the time you solve, for
+  example the next `response_L` of a convergence study.
+- **Install Numba.** It speeds up assembly for geometries the JAX backend
+  can't run, and flow fields.
 - **Cost grows quickly with `response_L`.** Explore low and confirm high.
 - **Memory.** `source_cache_bytes="auto"` uses at most half the free memory,
   shared across every live solver, so several solvers can't overcommit. Pass a
@@ -1045,6 +1103,9 @@ Trust a result when all of these hold:
   orientation is part of the problem then. Write it covariantly if you didn't
   mean that.
 - **Steps are too large.** Add `Proximal(weight)` or tighten the bounds.
+- **The shape never loses a symmetry it started with.** A symmetric start and
+  an invariant objective give a gradient with the same symmetry (the log
+  prints "starting shape has symmetry"). Perturb the start.
 
 ---
 
@@ -1073,6 +1134,7 @@ Methods on every shape:
 | `fix(*names, **values)`, `free_all()` | Hold parameters, or release them all |
 | `full(params)`, `flatten(params)`, `unflatten(vector)` | Convert between partial dicts, Params and flat vectors |
 | `check(params=None, raise_error=False)` | Returns a `ShapeCheck` with `ok`, `problems` and `gaps` |
+| `symmetry(params=None, max_order=12, tolerance=1e-8)` | Returns a `SymmetryReport`: rotation `axes` (with `order`, `center`), `mirrors`, `inversion`, `principal`, `chiral` (single surfaces) |
 | `mesh(params=None, resolution=32)` | `(points, faces)` arrays |
 | `show(params=None, views="3d", annotate=True, all_params=False, check=True, nodes=False, mesh=False, solver=None, backend="matplotlib", **previews)` | Annotated view of the free parameters, solve-free. `plot` is an alias. |
 | `interact(params=None, bounds=None, **show_options)` | Notebook sliders that redraw `show()`, refusing impossible values |
@@ -1097,7 +1159,8 @@ and `print(body)` for the part tree.
 
 | Name | Does |
 |---|---|
-| `StokesObject(geometry=..., response_L=5, quadrature_order=None, viscosity=1, source_cache_bytes="auto", use_numba=None)` | The solver |
+| `StokesObject(geometry=..., response_L=5, quadrature_order=None, viscosity=1, source_cache_bytes="auto", use_numba=None, backend="auto")` | The solver |
+| `solver.precompile(jacobian=True, wait=False)` | Compile the JAX programs in a background thread |
 | `.solve(params=None, jacobian=False)` | `R`, or `(R, dR)` |
 | `.tensors(params=None, origin="reaction", volume=None)` | Named tensors, as objectives see them |
 | `.forward(params)`, `.adjoint_gradient(state, weights)` | Low-level adjoint, for Σ W_ij dR_ij/dp without the full Jacobian |

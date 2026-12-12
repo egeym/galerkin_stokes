@@ -6,6 +6,57 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Shapes
+- `Surface.symmetry(params)` detects the rotation axes (order 2 to 12, or
+  continuous), mirrors and inversion under which the surface map is
+  equivariant, about any center, and returns a `SymmetryReport`.
+  `galerkin_stokes.geometry.symmetry.SymmetryGroup` is the interface for the
+  groups the solver will exploit later; no group is implemented yet.
+- `StokesOptimizer.run()` reports a symmetric starting shape when the
+  objective is invariant, since the run then cannot leave its symmetry class.
+
+### Solver
+- `solve(jacobian=True)` on a shape with no free parameters raises a clear
+  `ValueError` instead of failing inside a reshape.
+- JAX backend, on by default (`StokesObject(backend="auto")`): for every
+  `Surface` (Sphere, Rod, RadialHarmonic, ..., and the parts of a Composite)
+  the Stokeslet assembly and the adjoint contraction of the shape derivative
+  run in JAX as batched matrix products, on a GPU when JAX sees one. It
+  agrees with the Numba path to rounding (about 1e-15). A solve plus the
+  full shape gradient of a `RadialHarmonic(shape_L=5)` shape (35
+  parameters) is 4–6× faster than Numba on a 16-core CPU and 12–27× faster
+  on a laptop RTX 5070 (response_L 7, 12, 18: 1.8 s, 10 s, 101 s with Numba;
+  0.36 s, 2.4 s, 16 s on the CPU; 0.14 s, 0.89 s, 3.8 s on the GPU). Other geometries (`RadialHarmonicGeometry`,
+  `SurfaceMapGeometry`, `JaxGeometry`) fall back to Numba, then NumPy;
+  `backend="numba"` or `"numpy"` selects the earlier kernels and `"jax"`
+  requires JAX. `solver.backend` reports the choice.
+- The JAX backend computes each target's inner integrals with azimuthal FFTs
+  on rings of sources plus one Wigner rotation per target, instead of a dense
+  harmonic table per target: on a GPU at response_L 18 the assembly is 2.5×
+  (RadialHarmonic) to 5.7× (Rod) faster and a solve with its full Jacobian
+  1.2× to 1.9× faster than with dense tables, and the cache is about 5×
+  smaller.
+- The JAX backend is memory aware: the geometry-independent rotation
+  blocks are cached on the device within
+  `source_cache_bytes` (`"auto"`: half the free device memory, shared by the
+  solvers on it), the rest is recomputed per solve, and work arrays are
+  processed in target batches sized to the free memory. If the device still
+  runs out of memory, the backend drops its cache, halves its batches and
+  retries.
+- Less recompiling: solvers with the same shape and sizes share compiled
+  programs within a process; batch sizes are rounded so the same problem
+  compiles to the same program whatever memory is free; tables are passed to
+  the programs instead of being baked in; the rotation tables have one
+  program per response_L for all shapes; loops that do not run are not
+  compiled; and every program goes to the disk cache. A cold first solve with
+  its Jacobian at response_L 12 compiles in about 26 s on a GPU instead of 33 s.
+- `StokesObject.precompile()` compiles a solver's JAX programs in a
+  background thread.
+- Compiled JAX programs are cached on disk (`~/.cache/galerkin_stokes/jax`,
+  or `$GALERKIN_STOKES_COMPILATION_CACHE`; `off` disables it), so new
+  processes skip recompiling. A cache directory configured through JAX is
+  respected.
+
 ### Package layout
 - One handle, clear subpackages: `import galerkin_stokes as gs`, then
   `gs.geometry` (shape parameterizations), `gs.solver`, `gs.optimizer`,
@@ -40,6 +91,14 @@ All notable changes to this project are listed here. The format follows
   trial points as negative-radius shapes now reject none. The
   default floor is 0.05; `radius_floor=None` turns it off. The back-off
   stays as a safety net.
+- `StokesOptimizer` preconditions harmonic coefficients with a Sobolev
+  metric by default (`metric="sobolev"`, `metric_s=0.5`): SciPy works on
+  y with c_ℓm = (1 + ℓ(ℓ+1))^(−s/2) y_ℓm, which damps steps on high-ℓ
+  modes. Only the path changes, not the objective. Parameters other than
+  harmonic coefficients keep scale 1, so shapes such as rods and their
+  composites are optimized as before. `metric=None` restores the previous
+  behavior for `RadialHarmonic` shapes; `StokesOptimizer.metric_scale()`
+  returns the scales.
 
 ## [0.1.0] - 2026-11-27
 

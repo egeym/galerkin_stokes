@@ -184,13 +184,41 @@ class StokesOptimizer:
                   of the shape's own validity check, an integer n uses n
                   Fibonacci directions plus the six axis directions, "quadrature" only the solver's
                   nodes, or pass an (n, 3) array.
+    metric        "sobolev" (default) preconditions harmonic coefficients
+                  with the H^metric_s Sobolev metric: SciPy works on y with
+                  c_lm = (1 + l(l+1))**(-metric_s / 2) y_lm, so steps on
+                  high-l modes are damped. Coefficients are those of parts
+                  with shape_modes, such as RadialHarmonic; other parameters
+                  keep scale 1, so shapes without harmonic coefficients are
+                  unaffected. None optimizes every parameter as it is, in
+                  the Euclidean metric (the behavior before). Only the path to the
+                  optimum changes, not the objective (unlike the Sobolev
+                  penalty). Results are mapped back to the parameters,
+                  except scipy_result.jac, which stays in y.
+    metric_s      Sobolev order for metric="sobolev". Default 0.5.
+    precision     "mixed" (default) searches with the solver's expensive steps
+                  in float32 and then confirms in float64: SciPy restarts from
+                  the float32 optimum in float64, and if it is still moving
+                  after verify_iterations iterations, the run goes back to
+                  float32 from there (at most max_rounds times). The result is
+                  always converged, or reported, in float64. "float64" runs in
+                  double precision throughout; "float32" searches only and
+                  reports the final point in float64. Mixed precision needs
+                  the JAX backend; without it the run uses float64.
+    search_tol    tolerance of the float32 searches. Float32 tensors are good
+                  to about 1e-4 relative, so finer tolerances only stall the
+                  line search. Default 1e-4.
+    verify_iterations   iterations of each float64 check. Default 10.
+    max_rounds    float32 searches at most in a mixed run. Default 4.
     verbose       print what the run decides and one line per iteration.
     """
 
     def __init__(self, geometry, objective, *, maximize=False, penalties=(), constraints=(),
                  bounds=None, volume="initial", origin="reaction", gauge="auto",
                  response_L=5, solver_options=None, gauge_tolerance=1e-3,
-                 radius_floor=0.05, radius_grid=None, verbose=True):
+                 radius_floor=0.05, radius_grid=None, metric="sobolev", metric_s=0.5,
+                 precision="mixed", search_tol=1e-4, verify_iterations=10, max_rounds=4,
+                 verbose=True):
         self.geometry = geometry
         self.objective = objective
         self.maximize = maximize
@@ -216,9 +244,25 @@ class StokesOptimizer:
                              "or None to turn the radius constraint off.")
         self.radius_floor = radius_floor
         self.radius_grid = radius_grid
+        if metric not in (None, "sobolev"):
+            raise ValueError(f'metric is None or "sobolev", got {metric!r}.')
+        self.metric = metric
+        self.metric_s = float(metric_s)
+        if precision not in ("mixed", "float64", "float32"):
+            raise ValueError(f'precision is "mixed", "float64" or "float32", got {precision!r}.')
+        self.precision = precision
+        self.search_tol = float(search_tol)
+        self.verify_iterations = int(verify_iterations)
+        self.max_rounds = int(max_rounds)
         self.params0 = None
         self._penalty = None
         self.verbose = verbose
+
+    def _use_precision(self, precision):
+        """Switch the solver's expensive steps and drop cached evaluations."""
+        if self.solver.precision != precision:
+            self.solver.set_precision(precision)
+            self.problem._cache = None
 
     def _log(self, message):
         if self.verbose:
@@ -307,6 +351,33 @@ class StokesOptimizer:
 
     # Optimization.
 
+    def metric_scale(self):
+        """Per-parameter scale D in free_names order: parameters = D * optimizer variables.
+
+        All ones with metric=None. With metric="sobolev" (the default), the
+        entry of harmonic coefficient (l, m) is (1 + l(l+1))**(-metric_s / 2)
+        and every other parameter keeps 1, so shapes without harmonic
+        coefficients are optimized exactly as with metric=None.
+        """
+        geometry = self.geometry
+        names = geometry.free_names
+        scale = np.ones(len(names))
+        if self.metric is None:
+            return scale
+        parts = geometry.parts if getattr(geometry, "is_composite", False) else {None: geometry}
+        for k, name in enumerate(names):
+            # "coefficients[i]" on a single shape, "<part>.coefficients[i]" in a composite.
+            head, sep, tail = name.rpartition("coefficients[")
+            if not sep or (head and not head.endswith(".")):
+                continue
+            part = parts.get(head[:-1] if head else None)
+            modes = getattr(part, "shape_modes", None)
+            if modes is None:
+                continue
+            ell = modes[int(tail.rstrip("]"))][0]
+            scale[k] = (1.0 + ell * (ell + 1)) ** (-self.metric_s / 2)
+        return scale   # all ones when there are no free harmonic coefficients
+
     def run(self, params=None, *, maxiter=100, method="SLSQP", tol=None, options=None,
             callback=None):
         """Optimize from params (default: the geometry's defaults)."""
@@ -317,6 +388,12 @@ class StokesOptimizer:
             geometry.check(geometry.unflatten(jnp.asarray(p0)), raise_error=True)
         self.params0 = p0
         self._penalty = None
+        # Set-up (scale, gauge, symmetry) and the final report are in float64.
+        self._use_precision("float64")
+        precision = self.precision
+        if precision != "float64" and not self.solver.supports_float32:
+            self._log(f"  precision={precision!r} needs the JAX backend; running in float64")
+            precision = "float64"
         names = geometry.free_names
         log = self._log
         log(f"StokesOptimizer: {'maximize' if self.maximize else 'minimize'} "
@@ -393,6 +470,16 @@ class StokesOptimizer:
         log(f"  objective is {'' if invariant else 'not '}invariant under rigid motions"
             + (" (mirror " + symmetry["mirror"] + ")" if invariant else
                ", so the body's orientation and position are optimized too"))
+        if invariant and hasattr(geometry, "symmetry") \
+                and not getattr(geometry, "is_composite", False):
+            # Symmetric criticality: at a shape fixed by a group the gradient of
+            # an invariant objective is fixed too, so the run cannot leave
+            # the group's shapes.
+            found = geometry.symmetry(p0)
+            if found.symmetric:
+                log(f"  starting shape has symmetry: {found}")
+                log("    the gradient of an invariant objective keeps it, so the run "
+                    "stays in this symmetry class; perturb the start to search beyond it")
         origin = {"reaction": "center of reaction", "centroid": "volume centroid",
                   "solver": "solver origin"}.get(self.origin, "given origin") \
             if isinstance(self.origin, str) else "given origin"
@@ -461,19 +548,62 @@ class StokesOptimizer:
                 return
             history.append(self.problem.value(p))
             log(f"  iter {len(history) - 1:4d}  objective {history[-1]:+.6e}  "
+                f"[{self.solver.precision[-2:]}]  "
                 f"step {np.linalg.norm(p - last[0]):.2e}  "
                 f"{time.perf_counter() - started:7.1f} s")
             last[0] = p.copy()
             if callback is not None:
                 callback(geometry.unflatten(jnp.asarray(p)))
 
-        result = minimize(fun, p0, jac=True, method=method, bounds=bounds, tol=tol,
-                          constraints=scipy_constraints or (),
-                          options={"maxiter": maxiter, **(options or {})}, callback=record)
-        flat = np.asarray(result.x)
-        if not solvable(flat):
-            # Stopped (for example at maxiter) on a rejected trial point.
-            flat = rejected["x"]
+        steps = self.metric_scale()
+        if np.any(steps != 1):
+            log(f"  {self.metric} metric of order {self.metric_s:g} on "
+                f"{int(np.sum(steps != 1))} harmonic coefficient(s): steps on high-l modes "
+                f"are scaled by down to {steps.min():.3g} (metric=None turns it off)")
+        def stage(kind, start, budget, stage_tol):
+            # One SciPy run in one precision; returns (result, final solvable point).
+            self._use_precision(kind)
+            outcome = minimize(**_scaled(fun, start, bounds, scipy_constraints, record, steps),
+                               jac=True, method=method, tol=stage_tol,
+                               options={**(options or {}), "maxiter": budget})
+            outcome.x = steps * np.asarray(outcome.x)
+            point = np.asarray(outcome.x)
+            if not solvable(point):
+                # Stopped (for example at maxiter) on a rejected trial point.
+                point = rejected["x"]
+            stages.append({"precision": kind, "iterations": int(getattr(outcome, "nit", 0)),
+                           "message": str(outcome.message), "success": bool(outcome.success)})
+            return outcome, np.array(point, dtype=float)
+
+        stages = []
+        flat, used = p0, 0
+        if precision == "float64":
+            result, flat = stage("float64", p0, maxiter, tol)
+        else:
+            search_tol = self.search_tol if tol is None else max(tol, self.search_tol)
+            for round_ in range(1, self.max_rounds + 1):
+                log(f"  search {round_} in float32 (tol {search_tol:g})")
+                result, flat = stage("float32", flat, max(1, maxiter - used), search_tol)
+                used += stages[-1]["iterations"]
+                if precision == "float32" or used >= maxiter:
+                    break
+                budget = max(1, min(self.verify_iterations, maxiter - used))
+                log(f"  check in float64 from the float32 point ({result.message})")
+                searched = flat
+                result, flat = stage("float64", flat, budget, tol)
+                used += stages[-1]["iterations"]
+                moved = np.linalg.norm(flat - searched)
+                if stages[-1]["iterations"] < budget:
+                    log(f"  float64 check ended after {stages[-1]['iterations']} iteration(s), "
+                        f"{moved:.2e} from the float32 point: {result.message}")
+                    break
+                log(f"  float64 still moving after {budget} iterations "
+                    f"({moved:.2e} from the float32 point)"
+                    + ("; back to float32" if round_ < self.max_rounds and used < maxiter
+                       else ""))
+                if used >= maxiter:
+                    break
+        self._use_precision("float64")
         value, _, extra, _ = self.evaluate(flat)
         finer = StokesOptimizer(geometry, self.objective, constraints=self.constraints,
                                 volume=self.problem.volume, origin=self.origin, gauge=None,
@@ -490,13 +620,45 @@ class StokesOptimizer:
         return OptimizationResult(
             geometry=geometry, params=geometry.unflatten(jnp.asarray(flat)), flat=flat,
             start=geometry.unflatten(jnp.asarray(p0)), objective=value, penalty=extra, history=history, success=bool(result.success),
-            message=str(result.message), iterations=int(getattr(result, "nit", 0)),
+            message=str(result.message),
+            iterations=sum(item["iterations"] for item in stages),
+            precision=precision, stages=stages,
             solves=self.problem.solves, scipy_result=result, gauge=gauge, names=names,
             symmetry=self.problem.symmetry(flat), response_L=self.response_L,
             resolution_change=abs(finer_value - value) / max(abs(value), 1e-300),
             quantities=self.problem.quantities(flat), scale=self.problem.scale(flat),
             constraints=[self.problem.value(flat, i)
                          for i in range(1, len(self.constraints) + 1)])
+
+
+def _scaled(fun, x0, bounds, constraints, callback, scale):
+    """minimize() arguments in the variables y = x / scale.
+
+    fun returns (value, gradient) at x; values are unchanged and every
+    gradient or Jacobian picks up the chain-rule factor scale. With all
+    scales 1 the arguments are passed through untouched.
+    """
+    if np.all(scale == 1):
+        return {"fun": fun, "x0": x0, "bounds": bounds, "constraints": constraints or (),
+                "callback": callback}
+
+    def scaled_fun(y):
+        value, gradient = fun(scale * y)
+        return value, scale * np.asarray(gradient)
+
+    def scaled_constraint(item):
+        out = {"type": item["type"], "fun": lambda y: item["fun"](scale * y)}
+        if "jac" in item:
+            out["jac"] = lambda y: np.asarray(item["jac"](scale * y)) * scale
+        return out
+
+    if bounds is not None:
+        # scale > 0, so the order of each pair is kept.
+        bounds = [(None if lo is None else lo / s, None if hi is None else hi / s)
+                  for (lo, hi), s in zip(bounds, scale)]
+    return {"fun": scaled_fun, "x0": np.asarray(x0) / scale, "bounds": bounds,
+            "constraints": [scaled_constraint(c) for c in constraints] or (),
+            "callback": lambda y, *rest: callback(scale * np.asarray(getattr(y, "x", y)))}
 
 
 __all__ = ["StokesOptimizer", "OptimizationResult"]

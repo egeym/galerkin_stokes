@@ -13,6 +13,77 @@ from galerkin_stokes.core.kernels import njit
 from galerkin_stokes.core.kernels import _contract_motion_batch, _inner_stokeslet  # noqa: F401  (None without Numba)
 from galerkin_stokes.core.memory import reserve_auto_cache
 
+def _jax_supports(geometry):
+    """True when JAX is importable and can run this geometry's kernels."""
+    try:
+        from galerkin_stokes.solver.jax_backend import supports
+    except ImportError:
+        return False
+    return supports(geometry)
+
+
+# Quadrature nodes per girth along a slender part: the inner rule must place
+# nodes closer than the part's diameter along its length, or the Galerkin
+# matrix loses positive definiteness (a helical tube 100 radii long fails at
+# the degree-based default and is converged at this spacing).
+ELONGATION_NODES = 1.25
+
+
+def _elongation_order(geometry):
+    """Smallest inner quadrature order that resolves the geometry's slenderest part.
+
+    The surface map sends polar angle along the body for elongated shapes
+    (Rod, Helix, ribbons). The order must exceed ELONGATION_NODES times the
+    pole-to-pole arc length over the part's typical diameter (its median
+    ring perimeter / pi). Returns 0 when the geometry has no part map.
+    """
+    part_points, full = getattr(geometry, "part_points", None), getattr(geometry, "full", None)
+    if part_points is None or full is None:
+        return 0
+    polar = np.linspace(0, np.pi, 257)
+    azimuth = 2 * np.pi * np.arange(16) / 16
+    directions = np.stack(np.broadcast_arrays(
+        np.sin(polar)[:, None] * np.cos(azimuth), np.sin(polar)[:, None] * np.sin(azimuth),
+        np.cos(polar)[:, None]), axis=-1).reshape(-1, 3)
+    try:
+        parts = part_points(directions, full(None))
+    except Exception:                       # maps that need explicit parameters
+        return 0
+    need = 0
+    for points in parts.values():
+        points = np.asarray(points, dtype=float).reshape(len(polar), len(azimuth), 3)
+        meridian = np.linalg.norm(np.diff(points, axis=0), axis=2).sum(axis=0).mean()
+        girth = np.linalg.norm(points - np.roll(points, 1, axis=1), axis=2).sum(axis=1)
+        diameter = np.median(girth[64:193]) / np.pi
+        if diameter > 0:
+            need = max(need, int(np.ceil(ELONGATION_NODES * meridian / diameter)))
+    return need
+
+
+def default_quadrature_order(geometry, response_L):
+    """The inner quadrature order StokesObject uses when none is given.
+
+    The larger of the degree rule max(12, 2 max(degree, response_L) + 4) and
+    the elongation rule (_elongation_order), so slender parts stay resolved.
+    """
+    return max(12, 2 * max(geometry.degree, response_L) + 4, _elongation_order(geometry))
+
+
+def _cho_factor(matrix, overwrite=False):
+    try:
+        return cho_factor(matrix, overwrite_a=overwrite)
+    except np.linalg.LinAlgError as error:
+        raise _not_positive_definite(error) from None
+
+
+def _not_positive_definite(error):
+    """A LinAlgError that says what to do when the reduced Galerkin matrix is not SPD."""
+    return np.linalg.LinAlgError(
+        "The Galerkin matrix is not positive definite: the quadrature does not resolve "
+        "the surface (raise quadrature_order), or the surface touches itself. "
+        f"({error})")
+
+
 # Working memory per batch of targets. Larger batches mean fewer geometry
 # calls, which matters for JAX geometries, whose every call has a fixed
 # dispatch cost. Results do not depend on it.
@@ -39,8 +110,19 @@ class StokesObject:
         R, dR = solver.solve(jacobian=True)      # dR: (11, 11, parameters)
         tensors = solver.tensors()               # Kim-Karrila blocks / viscosity
 
+    backend chooses who runs the two expensive steps, the Stokeslet assembly
+    and the adjoint contraction of the shape derivative. "auto" (the
+    default) uses JAX (solver.jax_backend) for any Surface, including the
+    parts of a Composite, on the default JAX device: a GPU when JAX sees
+    one, otherwise the CPU. It falls back to Numba, then NumPy, for other
+    geometries. "jax" requires JAX and raises for geometries it cannot run;
+    "numba" and "numpy" select the earlier kernels. The backends agree to
+    rounding. solver.backend reports the choice.
+
     If Numba is installed, use_numba defaults to True. Set it to False to use
-    NumPy kernels or to True to require Numba explicitly.
+    NumPy kernels or to True to require Numba explicitly. It applies to the
+    Numba/NumPy path: whenever that path runs (backend="numba", or a
+    geometry JAX cannot run), and to flow fields and other diagnostics.
     Set cache_surface=True for a geometry without shape parameters to cache
     mapped source points within source_cache_bytes. Call
     clear_surface_cache() after changing the map or anything it closes over.
@@ -50,13 +132,15 @@ class StokesObject:
     source_cache_full_bytes and source_cache_bytes report both. Because
     the pool is shared, many solvers alive at once (composite parts,
     resolution checks) cannot overcommit memory. Pass an integer to fix
-    the budget, or 0 to stream every target.
+    the budget, or 0 to stream every target. With the JAX backend the same
+    budget holds the device-side tables instead (on a GPU, "auto" means
+    half of the free GPU memory, shared by the solvers on it).
     """
 
     def __init__(self, viscosity=1, mesh=None, shape_L=None, response_L=5,
                  *, geometry=None, radius=None, quadrature_order=None,
                  outer_lebedev_order="auto", source_cache_bytes="auto",
-                 surface=None, use_numba=None, cache_surface=False):
+                 surface=None, use_numba=None, cache_surface=False, backend="auto"):
         if mesh is not None:
             raise ValueError("Pass a geometry, a surface map, or radial harmonic settings.")
         if geometry is None and (surface is not None or shape_L is not None
@@ -85,23 +169,54 @@ class StokesObject:
         if use_numba and njit is None:
             raise ImportError("Install numba to use the compiled Galerkin kernels.")
         self.use_numba = njit is not None if use_numba is None else use_numba
+        if backend not in ("auto", "jax", "numba", "numpy"):
+            raise ValueError(f'backend is "auto", "jax", "numba" or "numpy", got {backend!r}.')
+        if backend == "numba" and njit is None:
+            raise ImportError("Install numba to use backend='numba'.")
+        if backend == "numba":
+            self.use_numba = True
+        elif backend == "numpy":
+            self.use_numba = False
+        composite = getattr(geometry, "is_composite", False)
+        use_jax = backend in ("auto", "jax") and not composite and _jax_supports(geometry)
+        if backend == "jax" and not composite and not use_jax:
+            raise ValueError("backend='jax' needs JAX and a Surface (Sphere, Rod, "
+                             "RadialHarmonic, a Composite's parts, ...) with a JAX surface map.")
         self.prefactor = 1 / (8 * np.pi * viscosity)
         self.translations, self.gradients = affine_modes()
         self._setup_quadrature(response_L, quadrature_order, outer_lebedev_order)
-        self._setup_source_cache(source_cache_bytes)
+        self._jax = None
+        if use_jax:
+            from galerkin_stokes.solver.jax_backend import JaxBackend
+
+            # The JAX tables take the cache budget; the NumPy path (flow fields
+            # and other diagnostics) then streams instead of caching.
+            self._jax = JaxBackend(self, source_cache_bytes)
+            self._setup_source_cache(0)
+        elif composite and backend != "numba" and backend != "numpy":
+            self._setup_source_cache(0)      # the parts hold the tables
+        else:
+            self._setup_source_cache(source_cache_bytes)
+        self.backend = "jax" if use_jax else ("numba" if self.use_numba else "numpy")
         self._multipart = None
-        if getattr(geometry, "is_composite", False):
+        if composite:
             # Rigid aggregates solve a block system with one solver per part.
             from galerkin_stokes.solver.multipart import MultiPartSystem
 
-            share = self.source_cache_bytes // len(geometry.parts)
+            if backend in ("numba", "numpy"):
+                share = int(self.source_cache_bytes // len(geometry.parts))
+            elif isinstance(source_cache_bytes, str):
+                share = "auto"               # parts draw from the shared pools
+            else:
+                share = int(source_cache_bytes // len(geometry.parts))
             self._multipart = MultiPartSystem(self, dict(
                 viscosity=viscosity, response_L=response_L,
                 # Every part shares one quadrature so cross blocks pair nodes.
-                quadrature_order=quadrature_order or max(
-                    12, 2 * max(geometry.degree, response_L) + 4),
-                outer_lebedev_order=outer_lebedev_order, source_cache_bytes=int(share),
-                use_numba=use_numba))
+                quadrature_order=quadrature_order or default_quadrature_order(
+                    geometry, response_L),
+                outer_lebedev_order=outer_lebedev_order, source_cache_bytes=share,
+                use_numba=use_numba, backend=backend))
+            self.backend = self._multipart.solvers[0].backend
         self.resistance_tensor = None
         self.jacobian = None
 
@@ -123,7 +238,7 @@ class StokesObject:
         """Set up the reference sphere rules and harmonics shared by all shapes."""
         self.response_modes = [(l, m) for l in range(response_L + 1)
                                for m in range(-l, l + 1)]
-        order = quadrature_order or max(12, 2 * max(self.geometry.degree, response_L) + 4)
+        order = quadrature_order or default_quadrature_order(self.geometry, response_L)
         if order < 2:
             raise ValueError("Use an inner quadrature order of at least two.")
         # Outer sphere measure is d(cos polar) d(azimuth).
@@ -334,10 +449,12 @@ class StokesObject:
     def _assemble(self, params, configuration):
         target_points = self._target_points(params)
         linear = _linear_part(configuration)
-        matrix = (
-            self._assemble_numba(params, linear, target_points) if self.use_numba
-            else self._assemble_numpy(params, linear, target_points)
-        )
+        if self._jax is not None:
+            matrix = self._jax.assemble(params, linear)
+        elif self.use_numba:
+            matrix = self._assemble_numba(params, linear, target_points)
+        else:
+            matrix = self._assemble_numpy(params, linear, target_points)
         rhs = self.geometry.rhs(self, params, configuration, target_points)
         # Reciprocity holds for the exact integral. Average the two quadrature entries.
         return (matrix + matrix.T) / 2, rhs, target_points
@@ -347,6 +464,55 @@ class StokesObject:
         matrix, rhs, _ = self._assemble(self.geometry.parameters(params), configuration)
         return matrix, rhs
 
+    @property
+    def precision(self):
+        """"float64", or "float32" while the JAX backend runs in single precision."""
+        solvers = self._multipart.solvers if self._multipart is not None else [self]
+        dtypes = {str(s._jax.dtype) for s in solvers if s._jax is not None}
+        return "float32" if "float32" in dtypes else "float64"
+
+    @property
+    def supports_float32(self):
+        """True when the expensive steps run on the JAX backend, which can use float32."""
+        solvers = self._multipart.solvers if self._multipart is not None else [self]
+        return all(s._jax is not None for s in solvers)
+
+    def set_precision(self, precision):
+        """Run the Stokeslet assembly and the adjoint contraction in "float32"
+        or "float64" (the default). Needs the JAX backend for "float32".
+
+        The gauge projection, Cholesky solve and everything after it stay in
+        float64. In float32 the resistance and its Jacobian are good to about
+        1e-5 relative: use it to search, and float64 to confirm a result.
+        """
+        if precision not in ("float32", "float64"):
+            raise ValueError(f'precision is "float32" or "float64", got {precision!r}.')
+        if precision == "float32" and not self.supports_float32:
+            raise ValueError("float32 needs the JAX backend (backend='auto' or 'jax' "
+                             "with a JAX surface map).")
+        solvers = self._multipart.solvers if self._multipart is not None else [self]
+        for solver in solvers:
+            if solver._jax is not None:
+                solver._jax.set_precision(precision)
+            solver._last_solve = None
+        self._last_solve = None
+
+    def precompile(self, *, jacobian=True, wait=False):
+        """Compile the JAX assembly (and, with jacobian, the gradient
+        contraction for the full Jacobian) in a background thread.
+
+        Call it on a solver you will need soon, for example the next
+        response_L of a convergence study, while the current one works; its
+        first solve then finds the programs ready. wait=True blocks until
+        compiled. Returns the futures (empty without the JAX backend).
+        """
+        solvers = self._multipart.solvers if self._multipart is not None else [self]
+        futures = []
+        for solver in solvers:
+            if solver._jax is not None:
+                futures += solver._jax.precompile(columns=(11,) if jacobian else (), wait=wait)
+        return futures
+
     def solve(self, params=None, *, jacobian=False, configuration=None):
         """Return resistance and, if requested, its shape Jacobian.
 
@@ -355,6 +521,9 @@ class StokesObject:
         """
         if jacobian and not self.geometry.supports_jacobian:
             raise ValueError("This geometry does not provide a shape Jacobian.")
+        if jacobian and self.geometry.parameter_count == 0:
+            raise ValueError("jacobian=True needs at least one free parameter; "
+                             "this shape has none.")
         if hasattr(self.geometry, "validate"):
             self.geometry.validate(params)      # impossible shapes raise ValueError
         params = self.geometry.parameters(params)
@@ -375,7 +544,7 @@ class StokesObject:
             gauge_basis = self.geometry.gauge(self, params, configuration, target_points)
         # Write C = P C_reduced with columns of P spanning the gauge subspace.
         # Factor P.T K P once and apply it to all eleven columns of P.T D.
-        factor = cho_factor(gauge_basis.T @ matrix @ gauge_basis)
+        factor = _cho_factor(gauge_basis.T @ matrix @ gauge_basis)
         reduced_density = cho_solve(factor, gauge_basis.T @ rhs)
         density_coefficients = gauge_basis @ reduced_density
 
@@ -493,7 +662,7 @@ class StokesObject:
         matrix, rhs, target_points = self._assemble(params, None)
         gauge_basis = (np.eye(3) if len(self.response_modes) == 1
                        else self.geometry.gauge(self, params, None, target_points))
-        factor = cho_factor(gauge_basis.T @ matrix @ gauge_basis)
+        factor = _cho_factor(gauge_basis.T @ matrix @ gauge_basis)
         density = gauge_basis @ cho_solve(factor, gauge_basis.T @ rhs)
         resistance = rhs.T @ density
         self._last_solve = (np.asarray(params, dtype=float).tobytes(), resistance)
@@ -537,6 +706,8 @@ class StokesObject:
     def _contract_kernel_derivative(self, params, linear, density_coefficients, target_points,
                                     target_tangents):
         """Compute C.T dK C for all shape parameters without assembling dK."""
+        if self._jax is not None:
+            return self._jax.contract(params, linear, density_coefficients, target_tangents)
         if self.use_numba and self._separable_jacobian():
             return self._contract_separable(params, linear, density_coefficients, target_points)
         return self._contract_general(params, linear, density_coefficients, target_points,

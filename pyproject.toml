@@ -23,6 +23,7 @@ dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
     "jax>=0.4.20",
+    "threadpoolctl>=3",     # caps BLAS threads next to JAX (core/threads.py)
 ]
 
 [project.optional-dependencies]

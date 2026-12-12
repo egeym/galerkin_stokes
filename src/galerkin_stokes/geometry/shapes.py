@@ -8,7 +8,7 @@ vectors:
     rod.params                  # Params(length=4.0, radius=0.3)
     StokesObject(geometry=rod, response_L=6).solve({"length": 5.0})
 
-Primitives are Sphere, Ellipsoid, Rod, Helix, HelicalRibbon and
+Primitives are Sphere, Ellipsoid, Rod, Helix, HelicalRibbon, TwistedRibbon and
 RadialHarmonic. Surface
 wraps your own map fn(directions, p), where p is a Params with attribute
 access (p.length). Each primitive is a Geometry, so StokesObject solves it
@@ -38,8 +38,10 @@ import numpy as np
 
 from galerkin_stokes.geometry.base import Geometry
 from galerkin_stokes.core.harmonics import harmonics
+from galerkin_stokes.core.jax_config import configure
 
 jax.config.update("jax_enable_x64", True)
+configure()      # also turns on the persistent compilation cache (see core.jax_config)
 
 # Default quadrature grows as 2 * degree + 4. Long, thin shapes need more
 # resolution than this cap gives; pass quadrature_order and response_L to
@@ -748,6 +750,15 @@ class Surface(Shape, Geometry):
         self._tangents = jax.jit(
             lambda d, v: jnp.swapaxes(jax.jacfwd(flat, argnums=1)(d, v), 1, 2))
 
+    def symmetry(self, params=None, **options):
+        """Rotation axes, mirrors and inversion the surface map respects at params.
+
+        Returns a SymmetryReport (print it); options go to
+        galerkin_stokes.geometry.symmetry.detect_symmetry.
+        """
+        from galerkin_stokes.geometry.symmetry import detect_symmetry
+        return detect_symmetry(self, params, **options)
+
     # Geometry interface used by StokesObject.
 
     def parameters(self, params):
@@ -770,6 +781,52 @@ class Surface(Shape, Geometry):
 
     def part_points(self, directions, params):
         return {self.name: self.fn(directions, params)}
+
+
+def _function_key(fn):
+    """A key equal for two functions that compute the same thing: same code,
+    globals and captured objects (two Sphere maps, lambda d, p: p.radius * d,
+    are equal). None for bound methods and other callables, which may read
+    instance state."""
+    code = getattr(fn, "__code__", None)
+    if code is None or hasattr(fn, "__self__"):
+        return None
+    cells = tuple(id(cell.cell_contents) for cell in (fn.__closure__ or ()))
+    defaults = tuple(id(value) for value in (fn.__defaults__ or ()))
+    return code, id(fn.__globals__), cells, defaults
+
+
+class _SharedPartMap:
+    """x = M fn(d, p) + s for every part with the same surface function fn,
+    with the part's parameters p, placement M and shift s passed in as one
+    vector w. Programs compiled for it are shared by all those parts."""
+
+    def __init__(self, fn, skeleton, shapes, parity):
+        self.size = sum(math.prod(shape) for _, shape in shapes) + 12
+
+        def flat(directions, w):
+            params, offset = _copy(skeleton), 0
+            for path, shape in shapes:
+                size = math.prod(shape)
+                _set(params, path, jnp.reshape(w[offset:offset + size], shape))
+                offset += size
+            matrix, shift = w[offset:offset + 9].reshape(3, 3), w[offset + 9:offset + 12]
+            if parity:
+                directions = directions * jnp.array([1.0, 1.0, -1.0])
+            return fn(directions, params) @ matrix.T + shift
+
+        self.fn = flat
+        self.points = jax.jit(flat)
+        self.tangents = jax.jit(lambda d, w: jnp.swapaxes(jax.jacfwd(flat, argnums=1)(d, w), 1, 2))
+
+
+class _PartTemplate:
+    """A part's shared map and its own local(vector) -> w."""
+
+    def __init__(self, shared, local):
+        self.shared, self.local = shared, local
+        self.fn, self.size = shared.fn, shared.size
+        self.points, self.tangents = shared.points, shared.tangents
 
 
 class Sphere(Surface):
@@ -1096,6 +1153,83 @@ class HelicalRibbon(Surface):
         return min(0.25, 0.5 * min(width, thickness) / (width + thickness))
 
 
+def _twisted_ribbon_dimensions(p):
+    L, w, h = float(p.length), float(p.width), float(p.thickness)
+    phi = float(p.angle)
+    wide = np.array([np.cos(phi), np.sin(phi), 0.0])
+    thick = np.array([np.sin(phi), -np.cos(phi), 0.0])
+    x = 0.5 * max(w, h) + h
+    return [("length", np.array([x, 0, -L / 2]), np.array([x, 0, L / 2])),
+            ("width", -w / 2 * wide, w / 2 * wide),
+            ("thickness", -h / 2 * thick, h / 2 * thick),
+            ("twist", np.array([0, 0, L / 2 + h]), None)]
+
+
+class TwistedRibbon(Surface):
+    """Straight slab of rectangular cross-section twisted about its long axis.
+
+    A length x width x thickness slab along z, centred at the origin, whose
+    cross-section turns about z linearly with height: at height z the wide
+    axis points along (cos phi, sin phi, 0) with
+
+        phi = angle + twist * z / length,
+
+    so twist radians from one end to the other (a twisted strip of paper,
+    held and turned at its ends). twist > 0 turns the section counter-clockwise
+    going up z, a right-handed twist. angle is the section's direction at the
+    middle.
+
+    The map is the Rod and HelicalRibbon construction on a straight axis, so it
+    is analytic and the solve converges spectrally. With u = d_z and
+    v = q_m(u) (d_x, d_y), |v|**2 = 1 - u**(2 m),
+
+        x = R(phi) ((thickness / 2) v_x / S, (width / 2) v_y / S),   z = length u / 2,
+        S**(2 n) = v_x**(2 n) + v_y**(2 n) + u**(2 m),
+
+    so the cross-section is the superellipse |2 x / thickness|**(2 n) +
+    |2 y / width|**(2 n) = 1, rotated by phi, and the ends are flat cuts with
+    rims rounded over about length / (2 m). n sets how square the edges are
+    (larger is sharper, n = 1 an ellipse); m = "auto" rounds the ends over about
+    half a thickness. Sharp edges and thin slabs need a higher response_L and
+    quadrature_order.
+    """
+
+    def __init__(self, length=7.5, width=4.0, thickness=1.0, twist=0.75 * math.pi,
+                 angle=0.0, *, n=3, m="auto", name=None):
+        if min(float(length), float(width), float(thickness)) <= 0:
+            raise ValueError("A twisted ribbon needs length, width and thickness > 0.")
+        m = _auto_m(length, float(thickness) / 2) if m == "auto" else int(m)
+        n = int(n)
+        if m < 1 or n < 1:
+            raise ValueError("m and n must be positive integers.")
+        self.m, self.n = m, n
+
+        def fn(d, p):
+            u = d[:, 2]
+            q = _rod_profile(u, m)
+            vx, vy = q * d[:, 0], q * d[:, 1]
+            S = (vx ** (2 * n) + vy ** (2 * n) + u ** (2 * m)) ** (1 / (2 * n))
+            thick, wide = p.thickness / 2 * vx / S, p.width / 2 * vy / S
+            phi = p.angle + p.twist * u / 2
+            c, s = jnp.cos(phi), jnp.sin(phi)
+            # Wide axis (c, s), thickness axis (s, -c): (thickness, width, z) is then a
+            # right-handed frame, so the surface is outward-oriented.
+            return jnp.stack([wide * c + thick * s, wide * s - thick * c, p.length / 2 * u],
+                             axis=1)
+
+        super().__init__(fn, {"length": length, "width": width, "thickness": thickness,
+                              "twist": twist, "angle": angle},
+                         degree=min(max(2 * m + 2, 2 * n), MAX_DEGREE_HINT), name=name,
+                         conditions=lambda p: [("length > 0", p.length),
+                                               ("width > 0", p.width),
+                                               ("thickness > 0", p.thickness)],
+                         dimensions=_twisted_ribbon_dimensions)
+
+    def touch_ratio(self, p):
+        width, thickness = float(p.width), float(p.thickness)
+        return min(0.25, 0.5 * min(width, thickness) / (width + thickness))
+
+
 class RadialHarmonic(Surface):
     """Star-shaped surface (radius + sum_lm c_lm Y_lm(omega)) omega, 1 <= ell <= shape_L.
 
@@ -1358,7 +1492,49 @@ class Composite(Shape, Geometry):
                        validate=False)
         view.fixed = self.fixed
         view._layout()
+        template = self._part_template(name)
+        if template is not None:
+            # Same map, but through a function shared by every part with the
+            # same surface: compiled once, not once per part.
+            view._template = template
+            local = template.local
+            view._points = lambda d, v: template.points(d, local(v))
+            view._tangents = lambda d, v: jnp.einsum(
+                "nwk,wp->npk", template.tangents(d, local(v)), jax.jacfwd(local)(v))
         return view
+
+    def _part_template(self, name):
+        """A _PartTemplate for part name, shared with parts that have the same
+        surface function, or None when the function cannot be compared."""
+        entry = next(e for e in self._entries if e.name == name)
+        key = _function_key(entry.surface.fn)
+        if key is None:
+            return None
+        # The part's parameters as its surface sees them, with links to shared
+        # parameters filled in (they are not stored under the part's name).
+        defaults = self.full(None)
+        skeleton = _copy(self._part_params(entry, defaults, self._context(defaults)))
+        shapes = tuple((path, tuple(np.shape(value))) for path, value in _leaves(skeleton))
+        key = (key, bool(entry.parity), shapes)
+        templates = self.__dict__.setdefault("_templates", {})
+        if key not in templates:
+            templates[key] = _SharedPartMap(entry.surface.fn, skeleton, shapes,
+                                            bool(entry.parity))
+        return _PartTemplate(templates[key], self._part_local(entry))
+
+    def _part_local(self, entry):
+        """Composite flat vector -> (part params, placement matrix, shift) as one vector."""
+
+        def local(vector):
+            params = self.unflatten(vector)
+            context = self._context(params)
+            matrix, shift = self._placement(entry, self._placed(params), context)
+            values = self._part_params(entry, params, context)
+            return jnp.concatenate([jnp.ravel(jnp.asarray(v, dtype=float))
+                                    for _, v in _leaves(values)]
+                                   + [jnp.ravel(matrix), jnp.ravel(shift)])
+
+        return local
 
     def _context(self, params):
         return _AssemblyContext(self, params)

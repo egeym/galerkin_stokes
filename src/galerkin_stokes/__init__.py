@@ -53,6 +53,12 @@ if TYPE_CHECKING:   # static imports so editors see the subpackages and their do
 
 _compat.install()
 
+# BLAS thread pools: next to JAX, one OpenBLAS thread per core runs several
+# times slower than a few (see core/threads.py; GALERKIN_BLAS_THREADS=0 opts out).
+from galerkin_stokes.core.threads import limit_blas_threads  # noqa: E402
+
+limit_blas_threads()
+
 # Flat names from before the subpackages: they resolve, but dir() lists only
 # the subpackages so tab completion stays short.
 _FLAT = {

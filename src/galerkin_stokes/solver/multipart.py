@@ -25,7 +25,7 @@ import warnings
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.linalg import block_diag, cho_factor, cho_solve
+from scipy.linalg import cho_solve
 
 jax.config.update("jax_enable_x64", True)
 
@@ -59,16 +59,41 @@ class MultiPartSystem:
 
     # Smooth cross interaction between two parts.
 
+    # Target-source pairs per chunk of a cross block (9 doubles each: ~300 MB).
+    cross_pairs = 1 << 22
+
     def _cross_block(self, source_points, target_points):
-        """K block with test modes on target_points and densities on source_points."""
-        z = target_points[:, None, :] - source_points[None, :, :]
-        distance = jnp.linalg.norm(z, axis=-1)
-        unit = z / distance[..., None]
-        kernel = (jnp.eye(3) + unit[..., :, None] * unit[..., None, :]) / distance[..., None, None]
-        kernel = self.prefactor * kernel
+        """K block with test modes on target_points and densities on source_points.
+
+        The (targets, sources, 3, 3) kernel is formed a chunk of targets at a
+        time and contracted at once, so the block never needs the full kernel
+        in memory (3+ GB for long tubes at response_L 20, which a GPU already
+        holding other buffers cannot always grant).
+        """
         weighted = self.weights[:, None] * self.tests
-        block = jnp.einsum("sa,tb,stcd->acbd", weighted, weighted, kernel)
-        return block.reshape(3 * self.modes, 3 * self.modes)
+        targets, sources = target_points.shape[0], source_points.shape[0]
+        chunk = int(max(1, min(targets, self.cross_pairs // max(sources, 1))))
+        count = -(-targets // chunk)
+        pad = count * chunk - targets
+        # Padding targets repeat a real point with zero weight: finite, no effect.
+        points = jnp.concatenate([target_points, jnp.repeat(target_points[:1], pad, axis=0)])
+        tests = jnp.concatenate([weighted, jnp.zeros((pad, weighted.shape[1]), weighted.dtype)])
+        points = points.reshape(count, chunk, 3)
+        tests = tests.reshape(count, chunk, -1)
+
+        def step(total, item):
+            chunk_points, chunk_tests = item
+            z = chunk_points[:, None, :] - source_points[None, :, :]
+            distance = jnp.linalg.norm(z, axis=-1)
+            unit = z / distance[..., None]
+            kernel = (jnp.eye(3) + unit[..., :, None] * unit[..., None, :]) \
+                / distance[..., None, None]
+            return total + jnp.einsum("sa,tb,stcd->acbd", chunk_tests, weighted, kernel), None
+
+        modes = weighted.shape[1]
+        start = jnp.zeros((modes, 3, modes, 3), dtype=weighted.dtype)
+        block, _ = jax.lax.scan(step, start, (points, tests))
+        return (self.prefactor * block).reshape(3 * self.modes, 3 * self.modes)
 
     def _cross_pairing_value(self, vector, i, j, left, right):
         points_i = self.views[i]._flat_fn(self.targets, vector)
@@ -99,7 +124,7 @@ class MultiPartSystem:
         basis, reduced = _weight_span(weights)
         reduced_density = density @ basis
         gradient = np.zeros((len(weights), self.composite.parameter_count))
-        residual = state["rhs"] - state["matrix"] @ density
+        residual = state["residual"]
         for i, solver in enumerate(self.solvers):
             rows = slice(i * size, (i + 1) * size)
             part_density = density[rows]
@@ -140,10 +165,11 @@ class MultiPartSystem:
         resistance, parts, state = self._solve_state(params)
         if not jacobian:
             return resistance, None
-        matrix, rhs, density, points = (state["matrix"], state["rhs"], state["density"],
-                                        state["points"])
+        residual, rhs, density, points = (state["residual"], state["rhs"], state["density"],
+                                          state["points"])
         size = 3 * self.modes
-        return resistance, self._full_jacobian(params, parts, size, matrix, rhs, density, points)
+        return resistance, self._full_jacobian(params, parts, size, residual, rhs, density,
+                                               points)
 
     def _solve_state(self, params):
         parts = len(self.solvers)
@@ -169,20 +195,42 @@ class MultiPartSystem:
                 matrix[i * size:(i + 1) * size, j * size:(j + 1) * size] = cross
                 matrix[j * size:(j + 1) * size, i * size:(i + 1) * size] = cross.T
         rhs = np.vstack(rhs)
-        gauge = block_diag(*gauges)
-        factor = cho_factor(gauge.T @ matrix @ gauge)
-        density = gauge @ cho_solve(factor, gauge.T @ rhs)
+        from galerkin_stokes.solver.stokes import _cho_factor   # lazy: stokes imports this module
+
+        # The gauge is block diagonal (one block per part), so project block by
+        # block, g_i^T M_ij g_j, straight into the reduced matrix. Forming the
+        # dense gauge and gauge^T M gauge would take three more matrices the
+        # size of M (10+ GB for 164 spheres at response_L 5).
+        reduced_rows = np.cumsum([0] + [g.shape[1] for g in gauges])
+        reduced = np.empty((reduced_rows[-1], reduced_rows[-1]))
+        for i in range(parts):
+            left = gauges[i].T @ matrix[i * size:(i + 1) * size]          # (r_i, parts * size)
+            for j in range(parts):
+                reduced[reduced_rows[i]:reduced_rows[i + 1],
+                        reduced_rows[j]:reduced_rows[j + 1]] = \
+                    left[:, j * size:(j + 1) * size] @ gauges[j]
+        projected_rhs = np.vstack([gauges[i].T @ rhs[i * size:(i + 1) * size]
+                                   for i in range(parts)])
+        # reduced is symmetric: its transpose is a Fortran-ordered view of the
+        # same matrix, which LAPACK factors in place (a C-ordered one is copied).
+        solution = cho_solve(_cho_factor(reduced.T, overwrite=True), projected_rhs)
+        del reduced
+        density = np.vstack([gauges[i] @ solution[reduced_rows[i]:reduced_rows[i + 1]]
+                             for i in range(parts)])
         resistance = rhs.T @ density
-        state = {"params": params, "matrix": matrix, "rhs": rhs, "density": density,
+        # The derivatives need the matrix only through this residual: keep it,
+        # not the matrix (2.5 GB for 164 spheres at response_L 5).
+        residual = rhs - matrix @ density
+        del matrix
+        state = {"params": params, "residual": residual, "rhs": rhs, "density": density,
                  "points": points, "resistance": resistance}
         return resistance, parts, state
 
-    def _full_jacobian(self, params, parts, size, matrix, rhs, density, points):
+    def _full_jacobian(self, params, parts, size, residual, rhs, density, points):
         count = self.composite.parameter_count
         data_term = np.zeros((11, 11, count))
         kernel_term = np.zeros((11, 11, count))
         correction = np.zeros((11, 11, count))
-        residual = rhs - matrix @ density
         for i, solver in enumerate(self.solvers):
             rows = slice(i * size, (i + 1) * size)
             part_density = density[rows]

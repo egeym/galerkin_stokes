@@ -41,15 +41,18 @@ def test_set_precision_rejects_unknown_and_non_jax():
 
 
 def test_mixed_optimizer_matches_float64():
-    bounds = {"pitch": (1.5, 6), "tube_radius": (0.1, 0.3),
-              "helix_radius": (0.5, 2), "turns": (1, 3)}
+    # Chirality is scale invariant, so with helix_radius free the run is held
+    # at the corner of the dilation gauge slice and the radius bounds. SLSQP
+    # stalls there and the two precisions stop at slightly different points.
+    # Fixing the radius removes the gauge, so both runs converge.
+    bounds = {"pitch": (1.5, 6), "tube_radius": (0.1, 0.3), "turns": (1, 3)}
     results = {}
     for precision in ("float64", "mixed"):
-        opt = StokesOptimizer(Helix(), chirality, maximize=True, response_L=6,
-                              precision=precision, bounds=bounds, verbose=False)
+        opt = StokesOptimizer(Helix().fix("helix_radius"), chirality, maximize=True,
+                              response_L=6, precision=precision, bounds=bounds, verbose=False)
         results[precision] = opt.run(maxiter=40)
     plain, mixed = results["float64"], results["mixed"]
-    assert mixed.success
+    assert plain.success and mixed.success
     assert [s["precision"] for s in mixed.stages][:2] == ["float32", "float64"]
     assert mixed.stages[-1]["precision"] == "float64"
     assert abs(mixed.objective - plain.objective) <= 1e-4 * abs(plain.objective)

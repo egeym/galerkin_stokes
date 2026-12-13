@@ -62,3 +62,16 @@ def test_near_contact_warns():
     solver = StokesObject(geometry=_pair(2.05), response_L=3, **FAST)
     with pytest.warns(UserWarning, match="near contact"):
         solver.solve()
+
+
+def test_minimum_gap_matches_all_pairs():
+    three = Composite([Sphere(1.0), Rod(3.0, 0.3).moved([0.4, 0.2, 3.1]),
+                       Sphere(0.5).moved([2.5, -1.0, 0.3])])
+    solver = StokesObject(geometry=three, response_L=3, **FAST)
+    multipart = solver._multipart
+    params = three.parameters(None)
+    gap, _ = multipart.minimum_gap(params)
+    points = [np.asarray(v.points(multipart.targets, None, params)) for v in multipart.views]
+    brute = min(np.linalg.norm(points[i][:, None] - points[j][None], axis=-1).min()
+                for i in range(len(points)) for j in range(i + 1, len(points)))
+    assert gap == pytest.approx(brute, rel=0, abs=1e-14)

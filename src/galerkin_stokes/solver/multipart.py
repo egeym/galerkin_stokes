@@ -102,12 +102,18 @@ class MultiPartSystem:
 
     def minimum_gap(self, params):
         """Smallest distance between nodes of different parts, and the node spacing."""
-        points = [view.points(self.targets, None, params) for view in self.views]
+        from scipy.spatial import cKDTree
+
+        # A k-d tree per part: all-pairs differences need memory quadratic in the
+        # node count (30 GB for two parts of 36k nodes, a sphere and a helix at
+        # response_L 24); nearest-neighbour queries give the same minimum exactly.
+        points = [np.asarray(view.points(self.targets, None, params), dtype=float)
+                  for view in self.views]
         gap = np.inf
-        for i in range(len(points)):
-            for j in range(i + 1, len(points)):
-                diff = points[i][:, None, :] - points[j][None, :, :]
-                gap = min(gap, np.sqrt((diff**2).sum(-1)).min())
+        for j in range(1, len(points)):
+            tree = cKDTree(points[j])
+            for i in range(j):
+                gap = min(gap, float(tree.query(points[i], k=1)[0].min()))
         size = max(np.ptp(p, axis=0).max() for p in points) / 2
         return gap, self._unit_spacing * size
 

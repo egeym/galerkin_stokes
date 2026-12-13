@@ -8,8 +8,8 @@ There are three layers, each usable on its own:
 
 | Layer | What it is | Module |
 |---|---|---|
-| **Shapes** | Smooth surfaces with named parameters: `Sphere`, `Ellipsoid`, `Rod`, `Helix`, `HelicalRibbon`, `RadialHarmonic`, your own `Surface`, and rigid `Composite` aggregates. Each one can plot, mesh and export STL. | `geometry/` |
-| **StokesObject** | Solves for the 11×11 grand resistance matrix R, and optionally dR/dp exactly. | `solver/` |
+| **Shapes** | Smooth surfaces with named parameters: `Sphere`, `Ellipsoid`, `Rod`, `Helix`, `HelicalRibbon`, `TwistedRibbon`, `RadialHarmonic`, your own `Surface`, and rigid `Composite` aggregates. Each one can plot, mesh, export STL and report its symmetries. | `geometry/` |
+| **StokesObject** | Solves for the 11×11 grand resistance matrix R, and optionally dR/dp exactly. Runs in JAX, on a GPU when JAX sees one. | `solver/` |
 | **StokesOptimizer** | Minimizes or maximizes any objective written in Kim–Karrila notation, handles gauge directions automatically, and adds penalties, constraints and checks. | `optimizer/` |
 
 **New here? Open [examples/getting_started.ipynb](examples/getting_started.ipynb)** for a one-minute
@@ -40,16 +40,18 @@ its docstring through these paths.
 
 ```sh
 cd galerkin_stokes                       # the cloned repository
-python -m pip install -e .              # numpy, scipy, jax
+python -m pip install -e .              # numpy, scipy, jax (CPU)
+python -m pip install -U "jax[cuda12]"  # optional: JAX on an NVIDIA GPU
 python -m pip install -e ".[all]"       # plus numba, matplotlib, ipywidgets, ipympl, pyvista, psutil
 python -m pip install -e ".[dev]"       # plus pytest and the notebook runners
-pytest -q                               # 174 tests, about 4 minutes, from any folder
+pytest -q                               # 174 tests, about 4 minutes on a GPU, from any folder
 ```
 
-The extras are `numba` (faster assembly), `viz` (matplotlib plots),
-`notebook` (`interact()` and rotatable views), `pyvista`, `memory` (psutil)
-and `all`. The NumPy core imports without JAX; the shapes, optimizer,
-invariants and multi-part modules import JAX and turn on 64-bit floats.
+The extras are `numba` (fallback kernels for geometries JAX can't run, see
+[Backends](#backends-gpu-and-precision)), `viz` (matplotlib plots), `notebook`
+(`interact()` and rotatable views), `pyvista`, `memory` (psutil) and `all`.
+The NumPy core imports without JAX; the shapes, optimizer, objectives and
+multi-part modules import JAX and turn on 64-bit floats.
 `galerkin_stokes.__version__` gives the version.
 
 ---
@@ -87,6 +89,37 @@ peanut.show()
 
 `shape.fix("radius")` or `shape.fix(radius=0.2)` holds a parameter constant.
 `shape.free_names` lists the entries of the flat parameter vector.
+`shape.symmetry()` reports the rotation axes, mirrors and inversion the
+shape has.
+
+### Backends, GPU and precision
+
+```python
+solver = StokesObject(geometry=rod, response_L=12)   # backend="auto"
+solver.backend                  # "jax" for every Surface and every Composite part
+solver.precompile()             # compile the JAX programs in a background thread
+solver.set_precision("float32") # 1e-5 to 1e-4 relative: for searching, not final answers
+solver.set_precision("float64")
+```
+
+- **JAX by default.** For every `Surface` (Sphere, Rod, Helix, RadialHarmonic,
+  ..., and each part of a Composite), the Stokeslet assembly and the
+  shape-gradient contraction run in JAX, on a GPU when JAX sees one, else on
+  the CPU.
+- **Numba, then NumPy,** for geometries without a JAX map
+  (`RadialHarmonicGeometry` and your own `Geometry` subclasses), or when you
+  pass `backend="numba"` or `"numpy"`. `backend="jax"` requires JAX. All
+  backends agree to about 1e-15.
+- **Mixed precision.** Consumer GPUs run float64 much slower than float32.
+  `StokesOptimizer(..., precision="mixed")`, the default, searches in float32
+  and confirms the optimum in float64. Use `precision="float64"` to stay in
+  double precision throughout.
+- **Compiled programs are cached on disk** in `~/.cache/galerkin_stokes/jax`,
+  so a new process skips recompiling. Set `GALERKIN_STOKES_COMPILATION_CACHE`
+  to another folder, or to `off`.
+- **BLAS threads** are capped at 4 on import, because more threads next to
+  JAX run slower. Set `GALERKIN_BLAS_THREADS` to change it, or `0` to leave
+  them alone.
 
 ### Building bodies
 
@@ -196,7 +229,11 @@ Expand q_j = Σ_b C_bj φ_b, where φ_b is a real spherical harmonic (degree ≤
 
 - **Outer integral:** a Lebedev rule, or a Gauss–Legendre × trapezoid product rule.
 - **Inner (singular) integral:** a polar rule centred on each target, with
-  t = sin(γ/2). Its Jacobian 4t cancels the 1/|z| singularity.
+  t = sin(γ/2). Its Jacobian 4t cancels the 1/|z| singularity. The JAX
+  backend uses one local grid of rings, rotated to each target. In the
+  target's frame each harmonic has a single azimuthal frequency, so a ring's
+  contribution is one FFT coefficient, and one Wigner rotation per target
+  returns to the global harmonics.
 - **Pressure gauge:** the density J_X n gives zero velocity everywhere. One
   linear gauge condition removes it before the Cholesky factorization of K.
   It never reaches R, because the affine modes are divergence free.
@@ -229,8 +266,9 @@ Differentiate K C = D. Because K is symmetric, dC drops out:
   dR = Cᵀ dD + dDᵀ C − Cᵀ dK C  (plus a gauge term when the gauge depends on shape).
 
 - **dD** comes from the tangents dx/dp at the targets.
-- **Cᵀ dK C** is contracted directly in the pair loop, without forming dK. Its
-  integrand is linear in the relative motion of each pair.
+- **Cᵀ dK C** is contracted directly, without forming dK: in the pair loop
+  (Numba) or as batched matrix products (JAX). Its integrand is linear in the
+  relative motion of each pair.
 - **Composite cross blocks** are differentiated by JAX.
 - **Shape tangents** dx/dp come from JAX (`jacfwd`) for shapes. The radial
   geometry has them analytically.
@@ -294,8 +332,8 @@ Parameters see only part of this group:
 
 - **Radial shapes:** rotations act exactly (Wigner-D) and there is no
   relabelling. Translation is not exact, because it moves the ray origin.
-- **JAX maps:** these may contain pure relabelling directions, which the
-  optimizer could exploit through discretization error.
+- **General `Surface` maps:** these may contain pure relabelling directions,
+  which the optimizer could exploit through discretization error.
 
 `StokesOptimizer` finds gauge directions automatically at the starting point:
 
@@ -395,23 +433,42 @@ close to the surface.
 
 ## Performance tips
 
-- **Resolution.** `response_L` sets the density degree, and the quadrature
-  order defaults to `max(12, 2·max(degree, response_L) + 4)`. Long, thin shapes
-  such as helices and high aspect-ratio rods need a higher `response_L` and
-  `quadrature_order`. Confirm with the resolution check.
-- **Numba** compiles assembly and the separable radial Jacobian. JAX shapes
-  use the general contraction, whose cost is dominated by evaluating dx/dp at
-  every source node.
+- **Resolution.** `response_L` sets the density degree. The quadrature order
+  defaults to the larger of `max(12, 2·max(degree, response_L) + 4)` and an
+  elongation rule, so slender shapes stay resolved even at low `response_L`.
+  Thin helices need a high `response_L` for the coupling blocks: on a helix
+  with tube radius 0.1 of its helix radius, B and G change by under 0.2%
+  between response_L 24 and 28, but at 8 they are still 6% and 18% off.
+  Confirm with the resolution check.
+- **GPU.** A solve plus the full shape gradient of a `RadialHarmonic(shape_L=5)`
+  shape (35 parameters) at response_L 7, 12 and 18 takes 0.14 s, 0.89 s and
+  3.8 s on a laptop RTX 5070; 0.36 s, 2.4 s and 16 s with JAX on a 16-core
+  CPU; and 1.8 s, 10 s and 101 s with Numba. The first solve of each size
+  also compiles, which takes tens of seconds on a GPU at high response_L.
+- **GPU memory.** The JAX backend caches its rotation tables within
+  `source_cache_bytes` (`"auto"`: half the free device memory, shared by the
+  solvers on it), batches its work to fit, and on running out of memory drops
+  the cache, halves its batches and retries.
 - **Source cache.** `source_cache_bytes="auto"` draws from one pool shared by
   every live solver: half the free memory, minus what other live automatic
   solvers already hold. Composites, resolution checks and repeated runs cannot
   overcommit memory. Pass an integer to fix a budget, or `0` to stream.
 - **Caching.** The optimizer solves once per parameter vector, and the
   objective, constraints and gradient share that solve.
-- **Rough costs at response_L = 3, without Numba, on 4 cores:**
-  - a rod solve takes under 1 s
-  - a helix gradient takes about 3 s
-  - a two-rod gradient takes about 5 s
+
+## Validation
+
+- **Sphere:** A, C and M match the exact values to rounding, and the blocks
+  that vanish (B, G, H) are below 1e-13.
+- **Two spheres** along their line of centres match the Stimson–Jeffery drag
+  to 1e-5.
+- **Independent boundary-element solver:** on a rod, a helical tube, a helix
+  with a spherical head and a twisted ribbon with rounded edges, all nine
+  Kim–Karrila blocks agree to within about 0.4%, inside the boundary-element
+  solver's own extrapolation error.
+- **Sharp edges** are the one large source of error: a smooth map from the
+  sphere can't make a crease, so `TwistedRibbon` rounds its edges, and a
+  sharp-edged slab differs by 3–10% depending on the block.
 
 ## Known limits
 
@@ -440,13 +497,17 @@ src/galerkin_stokes/
     affine.py              affine modes, AffineConfiguration, kim_karrila_tensors
     kernels.py             optional Numba kernels
     memory.py              free-memory probing for cache sizing
+    jax_config.py          64-bit floats and the on-disk compilation cache
+    threads.py             BLAS thread cap
   geometry/
     base.py                Geometry interface, RadialHarmonicGeometry
     shapes.py              named-parameter JAX shapes, Composite, validity, check/mesh/STL
     assembly.py            Param, placement steps, ring/array/chain/mirror patterns
     gauge.py               radial rotation generators, parity, relabelling detection
+    symmetry.py            detect_symmetry, SymmetryReport, SymmetryGroup
   solver/
     stokes.py              StokesObject: assembly, solve, Jacobian, forward/adjoint_gradient
+    jax_backend.py         JAX assembly and shape-gradient contraction, float32 mode
     multipart.py           block system for Composite shapes
     problem.py             ResistanceProblem (quantities, symmetry), volume moments,
                            center of reaction, force-free tensors, resistance_tensors

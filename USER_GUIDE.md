@@ -35,10 +35,10 @@ python -m pip install -e ".[dev]"       # plus pytest and the notebook runners
 pytest -q                               # 174 tests, about 4 minutes, from any folder
 ```
 
-Then import it from any folder. The extras are `numba` (faster assembly), `viz` (matplotlib plots),
+Then import it from any folder. The extras are `numba` (fallback kernels for geometries the JAX backend cannot run), `viz` (matplotlib plots),
 `notebook` (`interact()` and rotatable views), `pyvista`, `memory` (psutil)
 and `all`. The NumPy core imports without JAX; the shapes, optimizer,
-invariants and multi-part modules import JAX and turn on 64-bit floats.
+objectives and multi-part modules import JAX and turn on 64-bit floats.
 `galerkin_stokes.__version__` gives the version.
 
 The package is split into subpackages, one per job:

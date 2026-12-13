@@ -85,10 +85,8 @@ All notable changes to this project are listed here. The format follows
 - `optimization/` is now `optimizer/`, split into `core` (StokesOptimizer,
   OptimizationResult), `penalties`, `objectives` (was `invariants`) and
   `gauge` (gauge_directions).
-- The `Roughness` penalty is now `Sobolev`; `Roughness` still works.
-- `dir(galerkin_stokes)` lists only the subpackages. Flat imports and the
-  old module paths (`galerkin_stokes.optimization`, `galerkin_stokes.shapes`,
-  ...) still work.
+- The `Roughness` penalty is now `Sobolev`.
+- `dir(galerkin_stokes)` lists only the subpackages.
 - Every `__init__` has static imports for type checkers, so VS Code
   (Pylance) completes the lazy names and shows their docstrings.
 

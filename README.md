@@ -42,6 +42,8 @@ its docstring through these paths.
 cd galerkin_stokes                       # the cloned repository
 python -m pip install -e .              # numpy, scipy, jax (CPU)
 python -m pip install -U "jax[cuda12]"  # optional: JAX on an NVIDIA GPU
+python -m pip install -e ".[cuda]"      # optional: CUDA kernels for composites of many parts
+python -m pip install -e ".[fmm]"       # optional: FMM3D fast multipole, for many parts without a GPU
 python -m pip install -e ".[all]"       # plus numba, matplotlib, ipywidgets, ipympl, pyvista, psutil
 python -m pip install -e ".[dev]"       # plus pytest and the notebook runners
 pytest -q                               # 174 tests, about 4 minutes on a GPU, from any folder
@@ -274,12 +276,44 @@ block structured:
   assembles them exactly as for a single body.
 - **Off-diagonal blocks** couple distinct surfaces. Their kernel is smooth, so
   the outer product rule integrates it directly.
+- **Near-singular quadrature.** A node within a few node spacings of another
+  part sees a nearly singular integrand there. Its inner integral is redone
+  with a polar rule about the closest point on the other part, graded by
+  θ = δ sinh(u) with δ the distance over the local stretch of the map. This
+  removes the complex singularities at ±iδ, so the rule converges however small
+  the gap. Without it, K stops being positive definite once two spheres are
+  0.02 radii apart.
 - **Gauge:** each part keeps its own pressure null density, so the gauge is
   block diagonal.
+- **Many parts:** once the dense matrices would not fit in memory (over half the
+  available memory, or 4 GB), the matrix is never formed. Conjugate gradients
+  solve the gauge-reduced system, preconditioned by each part's own block. The
+  cross interactions are point-force sums at the nodes: a CUDA kernel (CuPy), the
+  same sum in JAX, or FMM3D's fast multipole method on the CPU. Memory grows
+  linearly with the part count instead of quadratically, and there is no Cholesky
+  factor. All three agree with the dense solve to the CG tolerance. Dense stays
+  faster while it fits. For lattices of unit spheres at `response_L=4` on a
+  laptop RTX 5070, repeat solves take:
+
+  | Spheres | Dense | Matrix-free (CUDA, float64) | Matrix-free (CUDA, compensated) |
+  |---|---|---|---|
+  | 27 | 2.6 s | 3.4 s (31 iterations) | – |
+  | 64 | 11 s | 16 s (43 iterations) | – |
+  | 125 | 38 s (2.8 GB peak) | 48 s (51 iterations) | 14 s (32 iterations, tol 1e-6) |
 
 All parts move as one rigid body, so R is still 11×11. Validation: two unit
 spheres translating along their line of centres match the exact
-Stimson–Jeffery drag to 1e-5 at centre distances 4 and 6.
+Stimson–Jeffery drag to 1e-5 at centre distances 4 and 6. Near contact, at
+centre distances 2.02 and 2.01 (gaps of 1% and 0.5% of the radius), they match
+to 2e-6 at `response_L=10`.
+
+```python
+StokesObject(geometry=cluster, response_L=5)                      # automatic
+StokesObject(geometry=cluster, multipart={"cross": "matrix_free", "engine": "cuda"})
+StokesObject(geometry=cluster, multipart={"cross": "dense", "near_distance": 0})
+```
+
+`help(galerkin_stokes.solver.multipart)` lists every option: engine, tolerances and near-rule size.
 
 ### 4. Exact shape derivatives
 
@@ -291,7 +325,10 @@ Differentiate K C = D. Because K is symmetric, dC drops out:
 - **Cᵀ dK C** is contracted directly, without forming dK: in the pair loop
   (Numba) or as batched matrix products (JAX). Its integrand is linear in the
   relative motion of each pair.
-- **Composite cross blocks** are differentiated by JAX.
+- **Composite cross blocks** are differentiated by JAX. The near corrections
+  are too, with their rules held fixed. In the matrix-free solve, one more
+  field evaluation gives the velocity gradients at every node, and the cross
+  term is their pairing with the densities, pulled back through dx/dp.
 - **Shape tangents** dx/dp come from JAX (`jacfwd`) for shapes. The radial
   geometry has them analytically.
 
@@ -308,6 +345,22 @@ The cost falls roughly as (r/11)². For a single entry such as A₁₁ (r = 1), 
 two-rod gradient drops from 12.5 s to 4.6 s. The result matches the full
 Jacobian to 1e-15. JAX supplies W for any objective, so you never write a
 derivative.
+
+**Geometry covectors.** On the JAX backend the kernel term does not loop over
+parameters. Each pair's derivative is linear in the relative motion
+δX_t − δX_s, so after contracting the densities with W it is a·(δX_t − δX_s)
+for one 3-vector a per pair and objective:
+
+- Summed over sources, the a's give a covector at each target, which meets the
+  target tangents dx/dp.
+- At the source nodes, −a is pulled back through the surface map with one
+  `jax.vjp` per objective.
+
+No pair array carries the parameter axis, so the pair work no longer grows
+with P. The full Jacobian, with 66 independent entries instead of a few
+objectives, still uses the per-parameter contraction. That contraction is
+also kept as the reference: `solver.covector_gradients = False`. The two
+agree to 1e-15 for P from 4 to 289.
 
 ### 6. What the objective sees
 
@@ -494,8 +547,16 @@ close to the surface.
 
 ## Known limits
 
-- Composites don't yet support `AffineConfiguration` (time-stepping), and cross
-  blocks lose accuracy near contact. There is no near-singular quadrature yet.
+- Composites don't yet support `AffineConfiguration` (time-stepping).
+- Near contact, the error comes from the density truncation: the lubrication
+  layer needs a higher `response_L` as the gap shrinks.
+- The CUDA engine runs in float64 by default (about 200 GFLOP/s on a laptop
+  GPU, whose float64 rate is 1/64 of float32). `multipart={"cuda_real":
+  "compensated"}` does float32 arithmetic with TwoSum-compensated float32
+  sums. That is 22–26× faster and accurate to about 1e-7, so pair it with a
+  CG tolerance near 1e-6.
+- The GPU engines are direct O(N²) sums. They beat the O(N) FMM3D wheel up to
+  roughly a million nodes on a laptop GPU. Beyond that, use `engine="fmm3d"`.
 - The gauge slice is linear and computed once at the starting point. For long
   runs that move far, restart from the result to re-slice.
 - `RadialHarmonicGeometry` with `shape_L=0` (no shape parameters) fails in
@@ -531,7 +592,10 @@ src/galerkin_stokes/
   solver/
     stokes.py              StokesObject: assembly, solve, Jacobian, forward/adjoint_gradient
     jax_backend.py         JAX assembly and shape-gradient contraction, float32 mode
-    multipart.py           block system for Composite shapes
+    multipart.py           block system for Composite shapes, dense or matrix-free
+    nearfield.py           near-singular quadrature for nearly touching parts
+    matrix_free.py         CG solve and cross-interaction engines (JAX, FMM3D)
+    cuda_direct.py         CUDA Stokeslet direct sums (CuPy)
     problem.py             ResistanceProblem (quantities, symmetry), volume moments,
                            center of reaction, force-free tensors, resistance_tensors
   optimizer/

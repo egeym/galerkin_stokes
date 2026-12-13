@@ -117,6 +117,16 @@ class StokesObject:
     "numba" and "numpy" select the Numba or NumPy kernels. The backends agree to
     rounding. solver.backend reports the choice.
 
+    multipart takes options for a Composite's block solve (a dict; see
+    solver.multipart for all of them). The cross interactions between parts
+    are dense blocks and a Cholesky solve while the dense matrices fit in
+    memory. Beyond that the matrix is never formed: a conjugate-gradient
+    solve applies them with a CUDA direct sum (CuPy), a JAX direct sum or
+    FMM3D's fast multipole method ({"cross": "matrix_free"} or "dense", and
+    {"engine": "cuda"}, "jax" or "fmm3d", force a choice). Nodes close to another part get a near-singular
+    quadrature, so parts may nearly touch ({"near_distance": 0} turns it
+    off).
+
     If Numba is installed, use_numba defaults to True. Set it to False to use
     NumPy kernels or to True to require Numba explicitly. It applies to the
     Numba/NumPy path: whenever that path runs (backend="numba", or a
@@ -137,7 +147,7 @@ class StokesObject:
 
     def __init__(self, geometry, response_L=5, *, viscosity=1, quadrature_order=None,
                  outer_lebedev_order="auto", source_cache_bytes="auto",
-                 use_numba=None, cache_surface=False, backend="auto"):
+                 use_numba=None, cache_surface=False, backend="auto", multipart=None):
         if not isinstance(geometry, Geometry):
             raise TypeError("geometry must be a Geometry instance.")
         if response_L < 0 or viscosity <= 0:
@@ -157,6 +167,8 @@ class StokesObject:
         elif backend == "numpy":
             self.use_numba = False
         composite = getattr(geometry, "is_composite", False)
+        if multipart is not None and not composite:
+            raise ValueError("multipart options apply to a Composite geometry only.")
         use_jax = backend in ("auto", "jax") and not composite and _jax_supports(geometry)
         if backend == "jax" and not composite and not use_jax:
             raise ValueError("backend='jax' needs JAX and a Surface (Sphere, Rod, "
@@ -194,7 +206,7 @@ class StokesObject:
                 quadrature_order=quadrature_order or default_quadrature_order(
                     geometry, response_L),
                 outer_lebedev_order=outer_lebedev_order, source_cache_bytes=share,
-                use_numba=use_numba, backend=backend))
+                use_numba=use_numba, backend=backend), options=multipart)
             self.backend = self._multipart.solvers[0].backend
         self.resistance_tensor = None
         self.jacobian = None
@@ -665,9 +677,8 @@ class StokesObject:
         gradient = 2 * np.einsum("fij,ijh->fh", weights, data)
         basis, reduced = _weight_span(weights)
         if basis.shape[1]:
-            kernel = self._contract_kernel_derivative(
-                params, np.eye(3), density @ basis, state["points"], tangents)
-            gradient -= np.einsum("fkl,klh->fh", reduced, kernel)
+            gradient -= self._contract_weighted(params, np.eye(3), density @ basis, reduced,
+                                                state["points"], tangents)
         if len(self.response_modes) > 1:
             gauge_derivative = self.geometry.gauge_vector_derivative(self, params, None, tangents)
             if gauge_derivative is not None:
@@ -676,6 +687,21 @@ class StokesObject:
                 pairing = np.einsum("ah,ai->ih", gauge_derivative, density)
                 gradient -= 2 * np.einsum("fij,ih,j->fh", weights, pairing, multipliers)
         return gradient[0] if single else gradient
+
+    # Adjoint gradients contract C^T dK C with the objective weights by
+    # geometry covectors on the JAX backend (pair work independent of the
+    # parameter count). False uses the per-parameter contraction instead,
+    # kept as the reference implementation.
+    covector_gradients = True
+
+    def _contract_weighted(self, params, linear, density, reduced, target_points,
+                           target_tangents):
+        """sum_kl reduced_fkl (C^T dK C)_kl for each functional, shape (F, P)."""
+        if self._jax is not None and self.covector_gradients:
+            return self._jax.contract_weighted(params, linear, density, reduced, target_tangents)
+        kernel = self._contract_kernel_derivative(params, linear, density, target_points,
+                                                  target_tangents)
+        return np.einsum("fkl,klh->fh", reduced, kernel)
 
     def _contract_kernel_derivative(self, params, linear, density_coefficients, target_points,
                                     target_tangents):

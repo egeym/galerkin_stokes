@@ -162,6 +162,7 @@ class _Program:
         self.padded, self.cached = padded, cached
         self.assemble = jax.jit(self._assemble_impl)
         self.contract = jax.jit(self._contract_impl)
+        self.contract_weighted = jax.jit(self._contract_weighted_impl)
         self.rotate = jax.jit(self._rotations)
         self.compiled = {}            # "assemble" / ("contract", columns) -> Future
 
@@ -284,6 +285,37 @@ class _Program:
                  - 3 * jnp.einsum("bs,bsh,bsi,bsj->ijh", W, um, uf, ug))
         return total, jnp.min(r)
 
+    def _covector_batch(self, params, linear, consts, modes, t, test, w_t, motion, table,
+                        reduced, chain=None):
+        """Weighted contraction sum_ij R_fij (C^T dK C)_ij for one target batch,
+        by geometry covectors (see contract_weighted). Returns (F, P)."""
+        rule = consts["rule"]
+        directions = self._directions(t, rule)
+        u, r = self._geometry(params, linear, t, directions)
+        W = w_t[:, None] * rule[4][None, :] / r**2
+        f = jnp.einsum("ba,akc->bkc", test, modes)                 # target density
+        g = self._source_density(modes, consts, table)             # source density
+        uf = jnp.einsum("bsk,bkc->bsc", u, f)
+        ug = jnp.einsum("bsk,bskc->bsc", u, g)
+        # The pair term is linear in the relative motion m = L (dX_t - dX_s):
+        # W [(m.f_i)(u.g_j) + (u.f_i)(m.g_j) - (u.m)(f_i.g_j + 3 (u.f_i)(u.g_j))].
+        # Contract i, j with R first: one spatial covector a per pair and functional.
+        a = (jnp.einsum("fij,bki,bsj->fbsk", reduced, f, ug)
+             + jnp.einsum("fij,bsi,bskj->fbsk", reduced, uf, g)
+             - u[None] * (jnp.einsum("fij,bki,bskj->fbs", reduced, f, g)
+                          + 3 * jnp.einsum("fij,bsi,bsj->fbs", reduced, uf, ug))[..., None])
+        a = (W[None, :, :, None] * a) @ linear                     # m.a = dX . (L^T a)
+        # Targets: sum over sources, then the given target tangents.
+        total = jnp.einsum("fbk,bhk->fh", a.sum(axis=2), motion)
+        # Sources: pull -a back through the surface map at the inner nodes,
+        # one reverse pass per functional (no parameter axis on any pair array).
+        flat = directions.reshape(-1, 3)
+        _, pullback = jax.vjp(lambda w: self.fn(flat, w).astype(t.dtype), params)
+        source = jax.vmap(lambda c: pullback(c)[0])(-a.reshape(a.shape[0], -1, 3))
+        if chain is not None:
+            source = source @ chain
+        return total + source, jnp.min(r)
+
     # Whole-solve programs: scan the cached targets, then the rest.
 
     def _scan(self, body, init, xs, tables, batch, consts):
@@ -333,6 +365,18 @@ class _Program:
         body = lambda t, test, w, mo, table: self._contraction_batch(
             params, linear, consts, modes, t, test, w, mo, table, chain)
         return self._scan(body, jnp.zeros((columns, columns, self.P), self.dtype),
+                          (targets, tests, outer, motions), tables,
+                          self.contraction_batch, consts)
+
+
+    def _contract_weighted_impl(self, params, linear, consts, targets, tests, outer, motions,
+                                density, reduced, tables, chain=None):
+        M = len(self.modes)
+        columns = density.shape[1]
+        modes = density.reshape(M, 3, columns)
+        body = lambda t, test, w, mo, table: self._covector_batch(
+            params, linear, consts, modes, t, test, w, mo, table, reduced, chain)
+        return self._scan(body, jnp.zeros((reduced.shape[0], self.P), self.dtype),
                           (targets, tests, outer, motions), tables,
                           self.contraction_batch, consts)
 
@@ -659,6 +703,43 @@ class JaxBackend:
             return jax.block_until_ready(self._contract(
                 params, linear, self._consts, self._targets, self._tests, self._outer,
                 jnp.asarray(motions, dtype=self.dtype), density, self._cached_tables(), *chain))
+
+        total, rmin = self._call(run)
+        if not float(rmin) > 0:
+            raise ValueError("Distinct quadrature nodes map to coincident surface points.")
+        return np.asarray(total, dtype=np.float64)
+
+    def contract_weighted(self, params, linear, density, reduced, target_tangents):
+        """sum_ij reduced_fij (C^T dK C)_ij for each functional f, shape (F, P).
+
+        The same quantity as einsum(reduced, contract(...)), by geometry
+        covectors: each pair's derivative is linear in the relative motion
+        dX_t - dX_s, so the densities and weights are contracted first into
+        one 3-vector per pair and functional. Target covectors meet the target
+        tangents; source covectors are pulled back through the surface map
+        with one vector-Jacobian product per functional. No pair array carries
+        the parameter axis, so the pair work does not grow with P.
+        """
+        M, S, T, P = self.sizes
+        if not P:
+            return np.zeros((len(reduced), 0))
+        chain = ()
+        if self._local is not None:
+            vector = jnp.asarray(params, dtype=jnp.float64)
+            chain = (jnp.asarray(jax.jacfwd(self._local)(vector), dtype=self.dtype),)
+            params = self._local(vector)
+        params = jnp.asarray(params, dtype=self.dtype)
+        linear = jnp.asarray(linear, dtype=self.dtype)
+        density = jnp.asarray(np.asarray(density, dtype=float), dtype=self.dtype)
+        reduced = jnp.asarray(np.asarray(reduced, dtype=float), dtype=self.dtype)
+        tangents = np.asarray(target_tangents, dtype=float)
+
+        def run():
+            motions = np.concatenate([tangents, np.zeros((self.padded - T, P, 3))])
+            return jax.block_until_ready(self._program.contract_weighted(
+                params, linear, self._consts, self._targets, self._tests, self._outer,
+                jnp.asarray(motions, dtype=self.dtype), density, reduced,
+                self._cached_tables(), *chain))
 
         total, rmin = self._call(run)
         if not float(rmin) > 0:

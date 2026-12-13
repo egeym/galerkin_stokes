@@ -6,6 +6,30 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Near-singular quadrature for `Composite` cross interactions. Nodes within
+  `near_distance` node spacings of another part (default 4) get a graded polar
+  rule about the closest point. Two unit spheres 0.01 apart now match
+  Stimson–Jeffery to 2e-6. Before, the matrix was not positive definite at
+  that gap. The shape Jacobian and adjoint gradient include the correction.
+- Adjoint gradients by geometry covectors on the JAX backend.
+  `adjoint_gradient` contracts the densities and objective weights into one
+  3-vector per node pair. It then pulls the vectors back through the target
+  tangents and, at the source nodes, through one vector-Jacobian product of
+  the surface map per objective, so no pair array carries the parameter axis.
+  The result agrees with the per-parameter contraction (still available as
+  `StokesObject.covector_gradients = False`) to 1e-15.
+- A matrix-free multipart solve for composites of many parts, chosen
+  automatically once the dense matrices would not fit in memory (the
+  `multipart` option of `StokesObject`).
+  Conjugate gradients, preconditioned by each part's self block, solve the
+  system. The cross interactions are applied by a CUDA kernel through CuPy, a
+  JAX direct sum, or FMM3D's fast multipole method. The Jacobian and adjoint
+  use velocity gradients from the same engine. Optional extras: `[cuda]` and
+  `[fmm]`. The CUDA engine can also run in float32 with compensated sums
+  (`multipart={"cuda_real": "compensated"}`): 22–26× faster, about 1e-7
+  relative.
+
 ### Removed
 - The backward-compatibility layer, since the package has no earlier users to
   support:
@@ -22,6 +46,10 @@ All notable changes to this project are listed here. The format follows
   - the aliases `StokesObject.harmonic_jacobian` (use `jacobian`), `Roughness`
     (use `Sobolev`) and `Shape.plot()` (use `show()`).
 - `geometry.gauge.relabeling_directions` now takes a `Surface`.
+
+### Changed
+- The near-contact warning now appears only when the near quadrature is off
+  (`multipart={"near_distance": 0}`).
 
 ### Fixed
 - `Composite` parts' minimum gap is found with a k-d tree. The all-pairs

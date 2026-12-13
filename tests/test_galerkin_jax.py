@@ -74,3 +74,47 @@ def test_helix_jacobian_matches_finite_differences():
     geometry = Helix(helix_radius=1.0, pitch=3.0, turns=1.0, tube_radius=0.3)
     solver = StokesObject(geometry=geometry, response_L=4, backend="numpy")
     _check_finite_differences(solver, geometry.parameters(None), None)
+
+
+def _covector_and_reference(solver, params, weights):
+    state = solver.forward(params)
+    solver.covector_gradients = False
+    reference = solver.adjoint_gradient(state, weights)
+    solver.covector_gradients = True
+    return solver.adjoint_gradient(state, weights), reference
+
+
+@pytest.mark.parametrize("rank", [1, 3, 11])
+def test_covector_adjoint_matches_parameter_contraction(rank):
+    from galerkin_stokes.geometry.shapes import Helix, RadialHarmonic
+
+    rng = np.random.default_rng(rank)
+    left = rng.standard_normal((2, 11, rank))
+    weights = left @ left.swapaxes(1, 2) - 0.5 * np.eye(11)     # symmetric, mixed signs
+    for geometry, L in ((Helix(1.0, 3.0, 1.0, 0.3), 4), (RadialHarmonic(5), 5)):
+        solver = StokesObject(geometry, response_L=L)
+        assert solver.backend == "jax"
+        params = geometry.parameters(None)
+        gradient, reference = _covector_and_reference(solver, params, weights)
+        assert np.abs(gradient - reference).max() < 1e-12 * np.abs(reference).max()
+
+
+def test_covector_adjoint_matches_finite_differences_on_composite():
+    from galerkin_stokes.geometry.shapes import Composite, Rod, Sphere, rotation
+
+    pair = Composite({"a": Sphere(1.0), "b": Rod(2.0, 0.4)},
+                     params={"d": [0.3, 0.1, 2.6], "angle": 0.4},
+                     place=lambda p: {"b": (rotation([1, 0, 0], p.angle), p.d)})
+    solver = StokesObject(pair, response_L=3)
+    params = pair.parameters(None)
+    weights = np.random.default_rng(5).standard_normal((11, 11))
+    weights = weights + weights.T
+    gradient, reference = _covector_and_reference(solver, params, weights)
+    assert np.abs(gradient - reference).max() < 1e-12 * np.abs(reference).max()
+    step = 1e-5
+    for k in range(len(params)):
+        shift = np.zeros_like(params)
+        shift[k] = step
+        difference = np.sum(weights * (solver.solve(params + shift)
+                                       - solver.solve(params - shift))) / (2 * step)
+        assert abs(difference - gradient[k]) < 1e-7 * np.abs(gradient).max()

@@ -32,6 +32,8 @@ viz = ["matplotlib>=3.7"]                # show(), compare(), traction and flow 
 notebook = ["matplotlib>=3.7", "ipywidgets>=8", "ipympl>=0.9"]   # interact(), rotatable views
 pyvista = ["pyvista>=0.42"]              # backend="pyvista" 3D views
 memory = ["psutil"]                      # better cache sizing
+cuda = ["cupy-cuda12x>=13"]              # CUDA direct sums for large composites
+fmm = ["fmm3dpy>=1.0"]                   # FMM3D fast multipole engine (no GPU needed)
 all = ["galerkin_stokes[numba,viz,notebook,pyvista,memory]"]
 dev = ["galerkin_stokes[viz,notebook]", "pytest>=7", "nbformat", "nbclient", "ipykernel"]
 

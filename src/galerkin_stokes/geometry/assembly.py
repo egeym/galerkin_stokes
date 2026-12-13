@@ -5,7 +5,7 @@ into one surface: each keeps its own surface and density, and the solver
 couples them hydrodynamically. Overlapping parts are an error, which
 check() and show() report.
 
-    from galerkin_stokes import Rod, Param, ring, rotation
+    from galerkin_stokes.geometry import Rod, Param, ring, rotation
 
     tilt = Param("tilt", 0.6)                     # one optimizable parameter
     arm = Rod(2.0, 0.3)

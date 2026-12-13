@@ -1,4 +1,4 @@
-"""The installed package: version, public API, subpackages and old module paths."""
+"""The installed package: version, public API and subpackages."""
 import importlib
 import subprocess
 import sys
@@ -6,13 +6,6 @@ import sys
 import pytest
 
 import galerkin_stokes
-
-OLD = {"shapes": "geometry.shapes", "assembly": "geometry.assembly",
-       "optimization": "optimizer", "optimization.optimizer": "optimizer",
-       "invariants": "optimizer.objectives", "optimization.invariants": "optimizer.objectives",
-       "visualize": "viz.physics", "bodyview": "viz.bodyview", "problem": "solver.problem",
-       "optimize": "solver.problem", "memory": "core.memory", "harmonics": "core.harmonics"}
-
 
 def test_version():
     assert galerkin_stokes.__version__.count(".") == 2
@@ -23,30 +16,19 @@ def test_public_names_resolve():
         assert getattr(galerkin_stokes, name) is not None, name
 
 
-@pytest.mark.parametrize("old, new", sorted(OLD.items()))
-def test_old_module_paths_are_aliases(old, new):
-    assert importlib.import_module(f"galerkin_stokes.{old}") is \
-        importlib.import_module(f"galerkin_stokes.{new}")
-
-
-def test_old_imports_keep_working():
-    from galerkin_stokes.optimize import optimize_shape  # noqa: F401
-    from galerkin_stokes.shapes import Rod
-    from galerkin_stokes.solver import StokesObject
-
-    assert Rod is galerkin_stokes.Rod and StokesObject is galerkin_stokes.StokesObject
-    from galerkin_stokes import MinGap, Roughness, StokesOptimizer, trace
-    from galerkin_stokes.optimization.optimizer import MinGap as old_gap, gauge_directions  # noqa: F401
-
-    gs = galerkin_stokes
-    assert StokesOptimizer is gs.optimizer.StokesOptimizer and MinGap is old_gap
-    assert Roughness is gs.optimizer.penalties.Sobolev and trace is gs.optimizer.objectives.trace
+@pytest.mark.parametrize("name", ["legacy", "shapes", "optimization", "StokesObject",
+                                  "Rod"])
+def test_only_subpackages_at_top_level(name):
+    with pytest.raises((AttributeError, ImportError)):
+        getattr(galerkin_stokes, name)
+    with pytest.raises(ImportError):
+        importlib.import_module(f"galerkin_stokes.{name}")
 
 
 def test_subpackage_layout():
     gs = galerkin_stokes
-    assert sorted(gs.__all__) == ["__version__", "core", "geometry", "legacy", "optimizer",
-                                  "solver", "viz"]
+    assert sorted(gs.__all__) == ["__version__", "core", "geometry", "optimizer", "solver",
+                                  "viz"]
     assert "Rod" not in dir(gs) and "optimizer" in dir(gs)
     assert gs.geometry.Rod is gs.geometry.shapes.Rod
     assert gs.geometry.ring is gs.geometry.assembly.ring

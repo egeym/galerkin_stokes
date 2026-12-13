@@ -1,8 +1,6 @@
 """ResistanceProblem: values and exact shape gradients of resistance functionals.
 
-This is the engine under StokesOptimizer. It also holds the earlier
-radial-focused optimize_shape interface, which galerkin_stokes.legacy
-re-exports; prefer StokesOptimizer for new work.
+This is the engine under StokesOptimizer.
 
 Objectives and constraints are plain JAX functions whose argument names
 choose what they receive, in Kim-Karrila notation:
@@ -23,25 +21,21 @@ Origin-dependent blocks (B, G, H and their tilde partners) are by default
 taken about the volume centroid, so a functional cannot change them by
 moving the body.
 
-Importing this module imports JAX and enables 64-bit floats, as
-jax_geometry does. The rest of galerkin_stokes never imports JAX.
+Importing this module imports JAX and enables 64-bit floats.
 """
 
 import inspect
-import warnings
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from numpy.polynomial.legendre import leggauss
-from scipy.optimize import minimize
 
 from galerkin_stokes.core.affine import affine_modes
-from galerkin_stokes.geometry.gauge import radial_parity, relabeling_directions, rotate_radial, rotation_generators
+from galerkin_stokes.geometry.gauge import radial_parity, rotate_radial
 from galerkin_stokes.geometry.base import RadialHarmonicGeometry
 from galerkin_stokes.core.harmonics import harmonics
 from galerkin_stokes.optimizer.objectives import affine_rotation, wrap
-from galerkin_stokes.geometry.jax_geometry import JaxGeometry
 
 jax.config.update("jax_enable_x64", True)
 
@@ -134,7 +128,7 @@ class VolumeMoments:
     Jacobians. All three follow from the divergence theorem as surface
     integrals of x (x . n) dS with weights 1/3, 1/4 and 1/5.
 
-    RadialHarmonicGeometry uses x . n dS = r**3 dOmega exactly. JaxGeometry
+    RadialHarmonicGeometry uses x . n dS = r**3 dOmega exactly. A Surface
     differentiates its map along the sphere coordinates with JAX. order is
     the Gauss-Legendre order in cos(polar); azimuth uses twice as many
     points.
@@ -187,14 +181,12 @@ class VolumeMoments:
 
 def _surface_maps(geometry):
     """JAX maps fn(directions, flat params) for each closed surface of a geometry."""
-    if isinstance(geometry, JaxGeometry):
-        return [geometry.fn]
     if getattr(geometry, "is_composite", False):
         return [geometry.part_geometry(name)._flat_fn for name in geometry.parts]
     if hasattr(geometry, "_flat_fn"):
         return [geometry._flat_fn]
-    raise TypeError("Volume moments need a RadialHarmonicGeometry, a JaxGeometry, or a "
-                    "shape from galerkin_stokes.geometry.shapes.")
+    raise TypeError("Volume moments need a RadialHarmonicGeometry or a shape from "
+                    "galerkin_stokes.geometry.shapes.")
 
 
 def center_of_reaction(resistance):
@@ -474,176 +466,6 @@ def _random_rotation(rng):
     q, r = np.linalg.qr(rng.standard_normal((3, 3)))
     q = q * np.sign(np.diag(r))
     return q if np.linalg.det(q) > 0 else -q
-
-
-def principal_rotation(second_moment):
-    """Proper rotation taking the principal axes of a second moment to x, y, z.
-
-    Axes are sorted by decreasing moment. Each axis sign makes its largest
-    component positive, and the last axis is flipped if needed for det +1.
-    The axes are not unique where moments are equal.
-    """
-    values, vectors = np.linalg.eigh(np.asarray(second_moment))
-    vectors = vectors[:, ::-1]
-    vectors *= np.sign(vectors[np.abs(vectors).argmax(axis=0), range(3)])
-    if np.linalg.det(vectors) < 0:
-        vectors[:, 2] *= -1
-    return vectors.T
-
-
-class ShapeOptimizationResult:
-    """Optimized parameters, the volume scale and the final quantities."""
-
-    def __init__(self, problem, scipy_result, history, symmetry=None):
-        self.scipy_result = scipy_result
-        self.params = np.asarray(scipy_result.x)
-        self.success = bool(scipy_result.success)
-        self.message = scipy_result.message
-        self.objective = problem.value(self.params)
-        self.constraints = [problem.value(self.params, i)
-                            for i in range(1, len(problem.functionals))]
-        self.scale = problem.scale(self.params)
-        self.volume = problem.volume
-        self.quantities = problem.quantities(self.params)
-        self.history = history
-        self.solves = problem.solves
-        self.symmetry = symmetry
-        self.canonical_params = None
-        geometry = problem.solver.geometry
-        if isinstance(geometry, RadialHarmonicGeometry):
-            # Rotate the optimum into its principal axes so optima compare.
-            self.canonical_rotation = principal_rotation(self.quantities["second_moment"])
-            self.canonical_params = rotate_radial(geometry, self.params,
-                                                  self.canonical_rotation)
-
-    def scaled_radial(self, geometry):
-        """Return (radius, params) for the volume-normalized radial shape."""
-        return self.scale * geometry.radius, self.scale * self.params
-
-    def __repr__(self):
-        return (f"ShapeOptimizationResult(success={self.success}, objective={self.objective:.6g}, "
-                f"scale={self.scale:.6g}, solves={self.solves}, message={self.message!r})")
-
-
-def optimize_shape(solver, objective, params0=None, *, maximize=False, constraints=(),
-                   volume=None, origin="centroid", bounds=None, method=None,
-                   options=None, moment_order=None, callback=None, normalize=True,
-                   min_radius="auto", center="auto", rotation_slice="auto"):
-    """Minimize (or maximize) a resistance functional over shape parameters.
-
-    objective and constraints are functions of Kim-Karrila quantities; see
-    ResistanceFunctional. Each constraint is a pair (fn, kind) with kind
-    "eq" (fn = 0) or "ineq" (fn >= 0). volume and origin are as in
-    ResistanceProblem. bounds is a sequence of (low, high) per parameter
-    or one pair for all. method defaults to L-BFGS-B without constraints
-    and SLSQP with them; any gradient-based scipy.optimize.minimize method
-    that accepts these arguments works. normalize divides the objective
-    by its magnitude at params0 inside the optimizer, since SLSQP and
-    L-BFGS-B use absolute tolerances; reported values are unscaled.
-
-    For RadialHarmonicGeometry, min_radius adds the linear constraint
-    radius + sum r_lm Y_lm >= min_radius on a dense set of directions,
-    which keeps trial shapes valid. "auto" uses 0.2 * geometry.radius and
-    None disables it. The constraint selects SLSQP by default.
-
-    Gauge handling. center adds the equality constraint centroid = 0, so
-    radial rays stay centred on the body; "auto" enables it for radial
-    geometries. rotation_slice quotients out rotations, which leave every
-    rotation-invariant functional unchanged: the linear constraints
-    (G_k p0) . p = 0 pick, on each rotation orbit, the representative
-    closest to the starting shape p0. Every orbit meets this slice. "auto"
-    enables it for radial geometries when ResistanceProblem.symmetry()
-    finds every functional rotation invariant. Generators that vanish at
-    p0, for example on a sphere, are skipped. For JaxGeometry, parameter
-    directions that only relabel the surface raise a warning.
-    Returns ShapeOptimizationResult.
-    """
-    geometry = solver.geometry
-    params0 = np.asarray(geometry.parameters(params0), dtype=float).copy()
-    functions, kinds = [], []
-    for item in constraints:
-        fn, kind = item
-        if kind not in ("eq", "ineq"):
-            raise ValueError('Constraint kinds are "eq" or "ineq".')
-        functions.append(fn)
-        kinds.append(kind)
-    problem = ResistanceProblem(solver, objective, constraints=functions, volume=volume,
-                                origin=origin, moment_order=moment_order)
-    if bounds is not None and np.ndim(bounds) == 1:
-        bounds = [tuple(bounds)] * len(params0)
-    scipy_constraints = []
-    if isinstance(geometry, RadialHarmonicGeometry) and min_radius is not None:
-        if isinstance(min_radius, str):
-            if min_radius != "auto":
-                raise ValueError('min_radius must be "auto", None or a length.')
-            min_radius = 0.2 * geometry.radius
-        directions = np.vstack([solver.targets, _sphere_coordinates(
-            max(24, 2 * geometry.degree + 8))[0]])
-        values = harmonics(directions, geometry.shape_modes)
-        scipy_constraints.append({
-            "type": "ineq",
-            "fun": lambda p: geometry.radius - min_radius + values @ p,
-            "jac": lambda p: values})
-    symmetry = problem.symmetry(params0)
-    radial = isinstance(geometry, RadialHarmonicGeometry)
-    if center == "auto":
-        center = radial
-    if center:
-        scipy_constraints.append({
-            "type": "eq",
-            "fun": lambda p: problem.moments(p)[1] / problem.moments(p)[0],
-            "jac": lambda p: _centroid_jacobian(problem.moments, p)})
-    if rotation_slice == "auto":
-        rotation_slice = radial and all(item["rotation"] for item in symmetry)
-    if rotation_slice:
-        if not radial:
-            raise ValueError("rotation_slice needs a RadialHarmonicGeometry.")
-        tangents = np.einsum("kpq,q->kp", rotation_generators(geometry), params0)
-        u, singular, _ = np.linalg.svd(tangents.T, full_matrices=False)
-        rows = u[:, singular > 1e-8 * max(1.0, np.linalg.norm(params0))].T
-        if len(rows):
-            scipy_constraints.append({"type": "eq", "fun": lambda p: rows @ (p - params0),
-                                      "jac": lambda p: rows})
-    if isinstance(geometry, JaxGeometry):
-        flagged = relabeling_directions(geometry, params0)[2]
-        if len(flagged):
-            warnings.warn(f"{len(flagged)} parameter direction(s) mostly slide points along "
-                          "the surface. They are flat in the continuum, so the optimizer may "
-                          "exploit quadrature error along them. See relabeling_directions().",
-                          stacklevel=2)
-    if method is None:
-        method = "SLSQP" if constraints or scipy_constraints else "L-BFGS-B"
-    scipy_constraints += [
-        {"type": kind,
-         "fun": lambda p, i=i: problem.value(p, i),
-         "jac": lambda p, i=i: problem.gradient(p, i)}
-        for i, kind in enumerate(kinds, start=1)]
-    history = []
-
-    def fun(p):
-        return sign * problem.value(p), sign * problem.gradient(p)
-
-    def record(p, *args):
-        history.append(problem.value(p))
-        if callback is not None:
-            callback(p)
-
-    # The first evaluation also fixes the default volume from the initial shape.
-    initial = problem.value(params0)
-    sign = -1.0 if maximize else 1.0
-    if normalize and initial != 0 and np.isfinite(initial):
-        sign /= abs(initial)
-    record(params0)
-    kwargs = {"bounds": bounds, "options": options or {}, "callback": record}
-    if scipy_constraints:
-        kwargs["constraints"] = scipy_constraints
-    result = minimize(fun, params0, jac=True, method=method, **kwargs)
-    return ShapeOptimizationResult(problem, result, history, symmetry)
-
-
-def _centroid_jacobian(moments, params):
-    (volume, first, _), (d_volume, d_first, _) = moments(params, jacobian=True)
-    return d_first / volume - np.outer(first, d_volume) / volume**2
 
 
 def resistance_tensors(solver, params=None, *, origin="reaction", volume=None):

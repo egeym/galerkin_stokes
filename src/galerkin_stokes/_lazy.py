@@ -3,14 +3,12 @@
 import importlib
 
 
-def lazy(package, table, eager=(), submodules=(), hidden=()):
+def lazy(package, table, eager=(), submodules=()):
     """__getattr__, __dir__ and the public names for a package whose names live in submodules.
 
     table       {submodule (relative to package): (names...)}.
     eager       names already in the package namespace, listed by __dir__.
     submodules  submodules imported on first attribute access (package.sub).
-    hidden      table names that still resolve but are not listed by __dir__
-                or returned as public names (kept for old scripts).
     """
     where = {name: module for module, names in table.items() for name in names}
 
@@ -30,7 +28,7 @@ def lazy(package, table, eager=(), submodules=(), hidden=()):
         globals_of(package)[name] = value
         return value
 
-    public = sorted((set(where) | set(submodules)) - set(hidden))
+    public = sorted(set(where) | set(submodules))
 
     def __dir__():
         return sorted(set(eager) | set(public))

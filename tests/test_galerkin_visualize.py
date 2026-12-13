@@ -6,8 +6,9 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from galerkin_stokes import (Composite, Rod, Sphere, StokesObject, irreducible_parts,  # noqa: E402
-                             plot_glyph, rotation)
+from galerkin_stokes.geometry import Composite, Rod, Sphere, rotation  # noqa: E402
+from galerkin_stokes.solver import StokesObject  # noqa: E402
+from galerkin_stokes.viz import irreducible_parts, plot_glyph  # noqa: E402
 from galerkin_stokes.core.affine import affine_modes  # noqa: E402
 from galerkin_stokes.viz.physics import boundary_velocity, directional, motion_weights  # noqa: E402
 

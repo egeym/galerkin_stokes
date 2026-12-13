@@ -6,8 +6,7 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-from galerkin_stokes import StokesObject  # noqa: E402
-from galerkin_stokes.geometry.jax_geometry import JaxGeometry  # noqa: E402
+from galerkin_stokes.solver import StokesObject  # noqa: E402
 from galerkin_stokes.solver.problem import VolumeMoments  # noqa: E402
 from galerkin_stokes.geometry.shapes import (  # noqa: E402
     Composite, Ellipsoid, Helix, Params, RadialHarmonic, Rod, Sphere, rotation,
@@ -15,9 +14,7 @@ from galerkin_stokes.geometry.shapes import (  # noqa: E402
 
 
 def _volume(shape):
-    flat = JaxGeometry(lambda d, q: shape._flat_fn(d, q),
-                       np.asarray(shape.flatten(shape.full())), degree=shape.degree)
-    return float(VolumeMoments(flat, order=64)(flat.default_params)[0])
+    return float(VolumeMoments(shape, order=64)(shape.parameters(None))[0])
 
 
 def test_params_access_fix_and_flatten():
@@ -88,7 +85,7 @@ def test_composite_placement_names_and_plot(tmp_path):
     directions = jnp.array([[0.0, 0.0, 1.0]])
     tip = two.part_points(directions, two.full())["rod2"][0]
     assert np.allclose(tip, np.asarray(rotation([1, 0, 0], 0.5)) @ np.array([0, 0, 1.5]) + np.array([0, 0, 4.0]))
-    two.plot().figure.savefig(tmp_path / "two.png")
+    two.show().figure.savefig(tmp_path / "two.png")
     two.save_stl(tmp_path / "two.stl")
     assert (tmp_path / "two.stl").read_text().startswith("solid")
 

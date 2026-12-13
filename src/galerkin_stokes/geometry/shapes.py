@@ -496,12 +496,6 @@ class Shape:
 
         return show(self, params, **options)
 
-    def plot(self, params=None, *, show_labels=False, **options):
-        """Alias of show(). show_labels=True is the older name for mesh=True."""
-        if show_labels:
-            options["mesh"] = True
-        return self.show(params, **options)
-
     def interact(self, params=None, **options):
         """Notebook sliders for the free parameters, redrawing show(); see interactive.py."""
         from galerkin_stokes.viz.interactive import interact
@@ -518,7 +512,7 @@ class Shape:
         return compare(self, first, second, **options)
 
     def _draw(self, params=None, *, ax=None, resolution=32, backend="matplotlib",
-              color=None, alpha=1.0, show_labels=False):
+              color=None, alpha=1.0, edges=False):
         """Plain surface drawing used inside other plots. Returns axes or plotter."""
         vertices, faces = self.mesh(params, resolution)
         if backend == "pyvista":
@@ -527,7 +521,7 @@ class Shape:
             cells = np.hstack([np.full((len(faces), 1), 3), faces]).ravel()
             plotter = pyvista.Plotter()
             plotter.add_mesh(pyvista.PolyData(vertices, cells), color=color or "tan",
-                             opacity=alpha, show_edges=show_labels)
+                             opacity=alpha, show_edges=edges)
             return plotter
         if backend != "matplotlib":
             raise ValueError('backend must be "matplotlib" or "pyvista".')
@@ -536,8 +530,8 @@ class Shape:
         if ax is None:
             ax = plt.figure().add_subplot(projection="3d")
         ax.plot_trisurf(vertices[:, 0], vertices[:, 1], vertices[:, 2], triangles=faces,
-                        color=color or "tan", alpha=alpha, linewidth=0.2 if show_labels else 0,
-                        edgecolor="k" if show_labels else None, shade=True)
+                        color=color or "tan", alpha=alpha, linewidth=0.2 if edges else 0,
+                        edgecolor="k" if edges else None, shade=True)
         low, high = vertices.min(axis=0), vertices.max(axis=0)
         center, half = (low + high) / 2, (high - low).max() / 2
         ax.set_xlim(center[0] - half, center[0] + half)
@@ -699,7 +693,7 @@ class Surface(Shape, Geometry):
 
         peanut = Surface(lambda d, p: d * (1 + p.bulge * d[:, 2:3] ** 2),
                          {"bulge": 0.4}, degree=4)
-        peanut.check(); peanut.plot()
+        peanut.check(); peanut.show()
         StokesObject(geometry=peanut, response_L=6).solve({"bulge": 0.6})
     """
 
@@ -1284,10 +1278,10 @@ class Composite(Shape, Geometry):
     parameters sit under its name (p.part1.length); Params get their own
     names (see assembly.Param). Parts are not merged: they must not overlap.
 
-    The original interface still works: parts maps names to Surfaces,
-    params holds extra parameters, and place(p) returns {part name:
-    (rotation matrix, translation)}, applied after each part's own
-    placement steps:
+    For placements the methods cannot express, pass place. Then parts
+    maps names to Surfaces, params holds extra parameters, and place(p)
+    returns {part name: (rotation matrix, translation)}, applied after
+    each part's own placement steps:
 
         two_rods = Composite(
             {"rod1": Rod(4, 0.3), "rod2": Rod(3, 0.3)},

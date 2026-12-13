@@ -117,27 +117,6 @@ def _linear_part(configuration):
     return np.eye(3) if configuration is None else configuration.matrix[:3, :3]
 
 
-class SurfaceMapGeometry(Geometry):
-    """A fixed surface given by a callable from unit directions to points.
-
-    surface takes unit directions of shape (n, 3) and returns physical
-    points of shape (n, 3). Parameters belong to the callable, which can
-    evaluate an analytic surface or a Cartesian harmonic expansion.
-    """
-
-    def __init__(self, surface):
-        if not callable(surface):
-            raise TypeError("surface must be callable.")
-        self.surface = surface
-
-    def points(self, directions, values, params):
-        flat = np.asarray(directions).reshape(-1, 3)
-        points = np.asarray(self.surface(flat), dtype=float)
-        if points.shape != flat.shape or not np.all(np.isfinite(points)):
-            raise ValueError("surface must return one finite Cartesian point per direction.")
-        return points.reshape(np.shape(directions))
-
-
 class RadialHarmonicGeometry(Geometry):
     """Star-shaped surface x = (radius + sum r_lm Y_lm(omega)) omega.
 

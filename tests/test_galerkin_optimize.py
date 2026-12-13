@@ -1,4 +1,4 @@
-"""Tests for the resistance shape optimizer. Skipped when JAX is not installed."""
+"""Tests for ResistanceProblem, volume moments and gauge tools. Skipped without JAX."""
 
 import numpy as np
 import pytest
@@ -6,13 +6,19 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-from galerkin_stokes import RadialHarmonicGeometry, StokesObject, kim_karrila_tensors  # noqa: E402
-from galerkin_stokes.geometry.jax_geometry import JaxGeometry  # noqa: E402
+from galerkin_stokes.core import kim_karrila_tensors  # noqa: E402
+from galerkin_stokes.geometry import RadialHarmonicGeometry, Surface  # noqa: E402
+from galerkin_stokes.solver import StokesObject  # noqa: E402
 from galerkin_stokes.solver.problem import (  # noqa: E402
-    ResistanceProblem, VolumeMoments, kim_karrila_tensors_jax, optimize_shape,
-    scale_resistance, shift_origin)
+    ResistanceProblem, VolumeMoments, kim_karrila_tensors_jax, scale_resistance, shift_origin)
 
 AXES = np.array([1.0, 1.2, 0.8])
+
+
+def _flat_surface(fn, params, degree=0):
+    """A Surface whose one parameter x is the vector fn(directions, x) takes."""
+    return Surface(lambda d, p: fn(d, p.x), {"x": np.asarray(params, dtype=float)},
+                   degree=degree, validate=False)
 
 
 def _radial(shape_L=3, response_L=4, seed=2, size=0.08):
@@ -44,8 +50,9 @@ def test_scaling_law_matches_scaled_solve():
 
 def test_shift_to_centroid_recovers_centered_sphere():
     offset = np.array([0.3, -0.2, 0.1])
-    shifted = JaxGeometry(lambda d, c: d + c, offset)
-    centered = StokesObject(shape_L=1, response_L=3, use_numba=False).solve()
+    shifted = _flat_surface(lambda d, c: d + c, offset)
+    centered = StokesObject(geometry=RadialHarmonicGeometry(1), response_L=3,
+                            use_numba=False).solve()
     resistance = StokesObject(geometry=shifted, response_L=3, use_numba=False).solve()
     assert not np.allclose(resistance, centered, atol=1e-6)
     assert np.allclose(shift_origin(resistance, offset), centered, atol=1e-8)
@@ -58,7 +65,7 @@ def test_shift_to_centroid_recovers_centered_sphere():
 
 
 def test_ellipsoid_volume_moments_are_exact():
-    geometry = JaxGeometry(lambda d, axes: d * axes + jnp.array([0.1, 0, -0.2]), AXES)
+    geometry = _flat_surface(lambda d, axes: d * axes + jnp.array([0.1, 0, -0.2]), AXES)
     volume, first, second = VolumeMoments(geometry)(AXES)
     exact = 4 * np.pi / 3 * np.prod(AXES)
     center = np.array([0.1, 0, -0.2])
@@ -72,7 +79,7 @@ def test_radial_volume_moments_match_jax_surface():
     solver, params = _radial()
     modes = solver.geometry.shape_modes
     from galerkin_stokes.core import harmonics
-    surface = JaxGeometry(lambda d, c: (1 + harmonics(d, modes, xp=jnp) @ c)[:, None] * d,
+    surface = _flat_surface(lambda d, c: (1 + harmonics(d, modes, xp=jnp) @ c)[:, None] * d,
                           params, degree=3)
     (radial, radial_jacobian) = VolumeMoments(solver.geometry)(params, jacobian=True)
     (generic, generic_jacobian) = VolumeMoments(surface, order=40)(params, jacobian=True)
@@ -97,10 +104,10 @@ def test_radial_gradients_match_finite_differences(origin):
 
 
 def test_jax_gradients_match_finite_differences():
-    geometry = JaxGeometry(lambda d, p: d * p[:3] + p[3:], np.r_[AXES, 0.1, 0.0, -0.1])
+    geometry = _flat_surface(lambda d, p: d * p[:3] + p[3:], np.r_[AXES, 0.1, 0.0, -0.1])
     solver = StokesObject(geometry=geometry, response_L=3, use_numba=False)
     problem = ResistanceProblem(solver, lambda H, M, A: jnp.sum(H ** 2) + M[0, 1, 0, 1] / A[1, 1])
-    analytic, difference = problem.check_gradient(geometry.default_params, step=1e-5)
+    analytic, difference = problem.check_gradient(geometry.parameters(None), step=1e-5)
     assert np.allclose(analytic, difference, rtol=1e-6, atol=1e-7 * np.abs(difference).max())
 
 
@@ -113,29 +120,6 @@ def test_fixed_volume_objective_is_scale_invariant():
     for name in ("A", "B", "G", "M", "second_moment"):
         assert np.allclose(small_value[name], big_value[name], rtol=1e-9, atol=1e-10), name
     assert np.isclose(big_value["volume"], 2.0)
-
-
-def test_minimizing_drag_at_fixed_volume_elongates_the_body():
-    solver, params = _radial(shape_L=2, response_L=3, size=0.01)
-    sphere_drag = 6 * np.pi * (3 / (4 * np.pi)) ** (1 / 3)
-    result = optimize_shape(solver, lambda A: A[0, 0], params, volume=1.0,
-                            bounds=(-0.3, 0.3), options={"maxiter": 15})
-    assert result.objective < 0.98 * sphere_drag
-    assert np.isclose(result.quantities["volume"], 1.0)
-    # Drag along x is lowest, so the body has stretched along x.
-    second = result.quantities["second_moment"]
-    assert second[0, 0] > second[1, 1] and second[0, 0] > second[2, 2]
-    assert result.history[-1] <= result.history[0]
-
-
-def test_constraints_are_respected():
-    solver, params = _radial(shape_L=2, response_L=3, size=0.01)
-    result = optimize_shape(
-        solver, lambda A: A[0, 0], params, volume=1.0, bounds=(-0.3, 0.3),
-        constraints=[(lambda A: A[0, 0] - 0.95 * A[1, 1], "ineq")], options={"maxiter": 30})
-    A = result.quantities["A"]
-    assert result.success
-    assert A[0, 0] >= 0.95 * A[1, 1] - 1e-6
 
 
 def test_unknown_quantity_names_are_rejected():
@@ -153,20 +137,17 @@ from galerkin_stokes.geometry.gauge import (  # noqa: E402
     radial_parity, relabeling_directions, rotate_radial, rotation_generators)
 from galerkin_stokes.optimizer.objectives import (  # noqa: E402
     EPS, affine_rotation, contract, covariant, det, eigenvalues, norm, trace)
-from galerkin_stokes import affine_modes  # noqa: E402
+from galerkin_stokes.core import affine_modes  # noqa: E402
 from galerkin_stokes.solver.problem import force_free_tensors  # noqa: E402
-
-# These tests also cover the deprecated shape_L / surface keywords.
-pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 
 ROTATION = Rotation.from_rotvec([0.4, -0.7, 0.3]).as_matrix()
 
 
 @pytest.mark.parametrize("matrix", [ROTATION, np.diag([1.0, 1.0, -1.0])])
 def test_affine_rotation_matches_moved_body(matrix):
-    body = StokesObject(geometry=JaxGeometry(lambda d, a: d * a, AXES), response_L=4,
+    body = StokesObject(geometry=_flat_surface(lambda d, a: d * a, AXES), response_L=4,
                         use_numba=False).solve()
-    moved = StokesObject(geometry=JaxGeometry(lambda d, a: (d * a) @ matrix.T, AXES),
+    moved = StokesObject(geometry=_flat_surface(lambda d, a: (d * a) @ matrix.T, AXES),
                          response_L=4, use_numba=False).solve()
     transform = affine_rotation(matrix)
     assert np.allclose(moved, transform @ body @ transform.T, atol=1e-12 * np.abs(body).max())
@@ -237,32 +218,14 @@ def test_force_free_tensors_balance_and_metric():
     assert np.allclose(resistance[:6] @ np.r_[rigid, coordinates], 0, atol=1e-12)
     work = np.r_[rigid, coordinates] @ resistance @ np.r_[rigid, coordinates]
     assert np.isclose(np.einsum("ij,ijkl,kl->", rate, tensors["shape_metric"], rate), work)
-    sphere = force_free_tensors(StokesObject(shape_L=1, response_L=3, use_numba=False).solve())
+    sphere = force_free_tensors(StokesObject(geometry=RadialHarmonicGeometry(1), response_L=3,
+                                             use_numba=False).solve())
     assert np.allclose(sphere["connection_U"], 0, atol=1e-10)
 
 
-def test_rotation_slice_and_centroid_constraints_hold():
-    solver, params = _radial(shape_L=2, response_L=3, size=0.05)
-    objective = covariant(lambda A, C: trace(A) / trace(C))
-    result = optimize_shape(solver, objective, params, volume=1.0, bounds=(-0.3, 0.3),
-                            options={"maxiter": 20})
-    assert result.symmetry[0]["rotation"]
-    generators = rotation_generators(solver.geometry)
-    slice_rows = np.einsum("kpq,q->kp", generators, params)
-    assert np.abs(slice_rows @ (result.params - params)).max() < 1e-6
-    assert np.abs(result.quantities["centroid"]).max() < 1e-6
-    second = ResistanceProblem(solver, objective, volume=1.0).quantities(
-        result.canonical_params)["second_moment"]
-    assert np.allclose(second, np.diag(np.diag(second)), atol=1e-10)
-    assert second[0, 0] >= second[1, 1] >= second[2, 2]
-
-
 def test_relabeling_directions_are_flagged():
-    geometry = JaxGeometry(
+    geometry = _flat_surface(
         lambda d, q: q[:3] * (d + q[3:]) / jnp.linalg.norm(d + q[3:], axis=1, keepdims=True),
         np.r_[AXES, 0.1, 0.0, 0.0])
     fractions, _, flagged = relabeling_directions(geometry)
     assert len(flagged) == 3 and fractions[2] < 1e-12 and fractions[3] > 0.2
-    solver = StokesObject(geometry=geometry, response_L=2, use_numba=False)
-    with pytest.warns(UserWarning, match="slide points along"):
-        optimize_shape(solver, lambda A: A[0, 0], options={"maxiter": 1})

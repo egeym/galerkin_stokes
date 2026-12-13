@@ -85,12 +85,12 @@ def test_jax_recovers_from_out_of_memory():
 
 
 def test_backend_selection():
-    from galerkin_stokes import RadialHarmonicGeometry
+    from galerkin_stokes.geometry import RadialHarmonicGeometry
 
     assert supports(Sphere(1.0)) and not supports(_two_rods())
     # Geometries without a JAX surface map fall back to Numba (or NumPy).
-    legacy = gs.solver.StokesObject(geometry=RadialHarmonicGeometry(2, 1.0), response_L=2)
-    assert legacy.backend in ("numba", "numpy") and legacy._jax is None
+    radial = gs.solver.StokesObject(geometry=RadialHarmonicGeometry(2, 1.0), response_L=2)
+    assert radial.backend in ("numba", "numpy") and radial._jax is None
     with pytest.raises(ValueError, match="needs JAX"):
         gs.solver.StokesObject(geometry=RadialHarmonicGeometry(2, 1.0), response_L=2,
                                backend="jax")

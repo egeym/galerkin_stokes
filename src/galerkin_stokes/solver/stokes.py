@@ -1,13 +1,11 @@
 """Geometry-agnostic Stokes single-layer Galerkin resistance solver."""
 
-import warnings
-
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 from scipy.linalg import cho_factor, cho_solve
 
 from galerkin_stokes.core.affine import affine_modes
-from galerkin_stokes.geometry.base import Geometry, RadialHarmonicGeometry, SurfaceMapGeometry, _linear_part
+from galerkin_stokes.geometry.base import Geometry, RadialHarmonicGeometry, _linear_part
 from galerkin_stokes.core.harmonics import harmonics, product_sphere_rule
 from galerkin_stokes.core.kernels import njit
 from galerkin_stokes.core.kernels import _contract_motion_batch, _inner_stokeslet  # noqa: F401  (None without Numba)
@@ -93,18 +91,18 @@ BATCH_BYTES = 128 * 1024**2
 class StokesObject:
     """Geometry-agnostic Stokes single-layer Galerkin resistance solver.
 
-    The surface comes from a Geometry: RadialHarmonicGeometry for
-    star-shaped radial coefficients with an analytic shape Jacobian,
-    SurfaceMapGeometry for any callable surface map, or your own subclass.
-    The earlier keywords shape_L and radius (for a RadialHarmonicGeometry)
-    and surface (for a SurfaceMapGeometry) still work but are deprecated;
-    pass geometry= instead. solve() takes the geometry's shape parameters,
+    The surface comes from a Geometry: a shape from
+    galerkin_stokes.geometry (Sphere, Rod, Helix, Surface, Composite, ...),
+    RadialHarmonicGeometry for star-shaped radial coefficients with an
+    analytic shape Jacobian, or your own subclass. solve() takes the
+    geometry's shape parameters,
     if any, and stores the last results in resistance_tensor and jacobian.
     The density basis is set independently by response_L.
 
     Example:
 
-        from galerkin_stokes import Rod, StokesObject
+        from galerkin_stokes.geometry import Rod
+        from galerkin_stokes.solver import StokesObject
         solver = StokesObject(geometry=Rod(4.0, 0.3), response_L=6)
         R = solver.solve({"length": 5.0})        # 11x11 grand resistance
         R, dR = solver.solve(jacobian=True)      # dR: (11, 11, parameters)
@@ -116,7 +114,7 @@ class StokesObject:
     parts of a Composite, on the default JAX device: a GPU when JAX sees
     one, otherwise the CPU. It falls back to Numba, then NumPy, for other
     geometries. "jax" requires JAX and raises for geometries it cannot run;
-    "numba" and "numpy" select the earlier kernels. The backends agree to
+    "numba" and "numpy" select the Numba or NumPy kernels. The backends agree to
     rounding. solver.backend reports the choice.
 
     If Numba is installed, use_numba defaults to True. Set it to False to use
@@ -137,28 +135,9 @@ class StokesObject:
     half of the free GPU memory, shared by the solvers on it).
     """
 
-    def __init__(self, viscosity=1, mesh=None, shape_L=None, response_L=5,
-                 *, geometry=None, radius=None, quadrature_order=None,
+    def __init__(self, geometry, response_L=5, *, viscosity=1, quadrature_order=None,
                  outer_lebedev_order="auto", source_cache_bytes="auto",
-                 surface=None, use_numba=None, cache_surface=False, backend="auto"):
-        if mesh is not None:
-            raise ValueError("Pass a geometry, a surface map, or radial harmonic settings.")
-        if geometry is None and (surface is not None or shape_L is not None
-                                 or radius is not None):
-            warnings.warn("StokesObject(shape_L=..., radius=..., surface=...) is deprecated. "
-                          "Pass geometry=RadialHarmonicGeometry(shape_L, radius) or a shape "
-                          "such as galerkin_stokes.Surface instead.", DeprecationWarning,
-                          stacklevel=2)
-        if geometry is None:
-            if surface is not None:
-                if shape_L is not None or radius is not None:
-                    raise ValueError("shape_L and radius apply only to radial geometry.")
-                geometry = SurfaceMapGeometry(surface)
-            else:
-                geometry = RadialHarmonicGeometry(
-                    5 if shape_L is None else shape_L, 1 if radius is None else radius)
-        elif surface is not None or shape_L is not None or radius is not None:
-            raise ValueError("Pass geometry alone, without shape_L, radius or surface.")
+                 use_numba=None, cache_surface=False, backend="auto"):
         if not isinstance(geometry, Geometry):
             raise TypeError("geometry must be a Geometry instance.")
         if response_L < 0 or viscosity <= 0:
@@ -219,11 +198,6 @@ class StokesObject:
             self.backend = self._multipart.solvers[0].backend
         self.resistance_tensor = None
         self.jacobian = None
-
-    @property
-    def harmonic_jacobian(self):
-        """Deprecated alias of jacobian, the last shape Jacobian from solve()."""
-        return self.jacobian
 
     def _separable_jacobian(self):
         return self.geometry.separable_tangents(

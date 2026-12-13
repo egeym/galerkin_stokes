@@ -8,7 +8,7 @@ sphere times rigid motions of the body. Shape parameters see less:
   (Wigner-D blocks), and rotation_generators() returns their
   infinitesimal generators. Translations do not act on the parameters
   at finite degree, because moving the body moves the ray origin.
-* JaxGeometry parameters can contain pure relabelings, which move points
+* Surface parameters can contain pure relabelings, which move points
   along the surface. They are flat in the continuum but not after
   discretization, so an optimizer can exploit quadrature error along
   them. relabeling_directions() finds them.
@@ -68,7 +68,7 @@ def radial_parity(geometry):
 
 
 def relabeling_directions(geometry, params=None, *, order=None, tolerance=0.05):
-    """Find parameter directions of a JaxGeometry that mostly slide points along the surface.
+    """Find parameter directions of a Surface that mostly slide points along the surface.
 
     For each direction v, the normal fraction is the area integral of
     (dx/dp v . n)**2 divided by that of |dx/dp v|**2. It is one for
@@ -81,13 +81,14 @@ def relabeling_directions(geometry, params=None, *, order=None, tolerance=0.05):
     params = jnp.asarray(geometry.parameters(params), dtype=float)
     order = order or max(24, 2 * geometry.degree + 8)
     directions, weights, d_u, d_phi = _sphere_coordinates(order)
-    surface = lambda d: geometry.fn(d, params)
+    fn = geometry._flat_fn                      # fn(directions, flat params)
+    surface = lambda d: fn(d, params)
     _, x_u = jax.jvp(surface, (directions,), (d_u,))
     x_phi = jax.jvp(surface, (directions,), (d_phi,))[1]
     normal = np.asarray(jnp.cross(x_phi, x_u))
     area = np.linalg.norm(normal, axis=1)
     unit = normal / area[:, None]
-    tangents = np.asarray(jax.jacfwd(geometry.fn, argnums=1)(directions, params))  # (n, 3, P)
+    tangents = np.asarray(jax.jacfwd(fn, argnums=1)(directions, params))  # (n, 3, P)
     normal_part = np.einsum("nc,ncp->np", unit, tangents)
     measure = weights * area
     total = np.einsum("n,ncp,ncq->pq", measure, tangents, tangents)

@@ -10,7 +10,7 @@ def harmonics(points, modes, *, xp=np):
     Column (ell, m) is Y_ell0 for m = 0, sqrt(2) Re Y_ellm for m > 0, and
     sqrt(2) Im Y_ell|m| for m < 0, with SciPy's sph_harm_y conventions
     (Condon-Shortley phase included). Pass xp=jax.numpy to evaluate the
-    same recurrence on JAX arrays, for example inside a JaxGeometry.
+    same recurrence on JAX arrays, for example inside a Surface map.
     """
     if xp is np:
         points = np.asarray(points, dtype=float)

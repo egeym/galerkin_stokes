@@ -32,9 +32,7 @@ gs.viz.show, gs.viz.StokesFlow                                # pictures
 
 The NumPy core loads at once. Names that need JAX or matplotlib load the
 first time you use them. Editors such as VS Code (Pylance) see every name and
-its docstring through these paths. The older flat imports
-(`from galerkin_stokes import Rod, StokesOptimizer, ...`) still work but are
-no longer listed by tab completion.
+its docstring through these paths.
 
 ---
 
@@ -45,7 +43,7 @@ cd galerkin_stokes                       # the cloned repository
 python -m pip install -e .              # numpy, scipy, jax
 python -m pip install -e ".[all]"       # plus numba, matplotlib, ipywidgets, ipympl, pyvista, psutil
 python -m pip install -e ".[dev]"       # plus pytest and the notebook runners
-pytest -q                               # 141 tests, about 3 minutes, from any folder
+pytest -q                               # 174 tests, about 4 minutes, from any folder
 ```
 
 The extras are `numba` (faster assembly), `viz` (matplotlib plots),
@@ -117,9 +115,8 @@ R = StokesObject(geometry=two_rods, response_L=5).solve()
 ```
 
 Parts stay separate surfaces, rigidly joined. This is an assembly, not a
-boolean merge, so parts must not overlap. The older
-`Composite(parts, params, place=lambda p: ...)` form still works, for
-placements the methods can't express. See the
+boolean merge, so parts must not overlap. For placements the methods can't
+express, pass a function: `Composite(parts, params, place=lambda p: ...)`. See the
 [user's guide](USER_GUIDE.md#building-bodies-assemblies).
 
 ### Optimizing
@@ -353,7 +350,7 @@ differentiates all of them. They live in `galerkin_stokes.optimizer.penalties`.
 |---|---|---|
 | `MaxExtension(r_max, w)` | Σ max(0, \|x − x̄\| − r_max)² | surface nodes (convex in x) |
 | `MinGap(gap, w)` | Σ max(0, gap − \|x_i − x_j\|)² between parts | composite surfaces |
-| `Sobolev(w, s)` | Σ [ℓ(ℓ+1)]ˢ c_ℓm² | harmonic coefficients (s=1 area, s=2 bending proxy); `Roughness` is the old name |
+| `Sobolev(w, s)` | Σ [ℓ(ℓ+1)]ˢ c_ℓm² | harmonic coefficients (s=1 area, s=2 bending proxy) |
 | `Proximal(w, ref)` | \|p − p_ref\|² | flat parameters |
 | `ParameterPenalty(fn, w)` | fn(Params) | anything you write |
 
@@ -423,16 +420,11 @@ close to the surface.
 - The gauge slice is linear and computed once at the starting point. For long
   runs that move far, restart from the result to re-slice.
 - `RadialHarmonicGeometry` with `shape_L=0` (no shape parameters) fails in
-  `solve()`. This bug predates this work and was left unfixed.
+  `solve()`.
 - Helix and rod defaults cap the quadrature hint (`shapes.MAX_DEGREE_HINT`), so
   very slender shapes need explicit resolution settings.
 - The connection's curvature, the SE(3) holonomy of shape cycles, is not
   computed yet.
-- Earlier interfaces still work. These are `optimize_shape`, `JaxGeometry`,
-  `SurfaceMapGeometry`, `galerkin_stokes.optimize` (now `solver.problem`), and
-  `harmonic_jacobian` (now `jacobian`). They live in `galerkin_stokes.legacy`.
-  The keywords `StokesObject(shape_L=..., radius=..., surface=...)` warn and
-  point to `geometry=`.
 
 ## Layout
 
@@ -449,11 +441,10 @@ src/galerkin_stokes/
     kernels.py             optional Numba kernels
     memory.py              free-memory probing for cache sizing
   geometry/
-    base.py                Geometry interface, RadialHarmonicGeometry, SurfaceMapGeometry
+    base.py                Geometry interface, RadialHarmonicGeometry
     shapes.py              named-parameter JAX shapes, Composite, validity, check/mesh/STL
     assembly.py            Param, placement steps, ring/array/chain/mirror patterns
     gauge.py               radial rotation generators, parity, relabelling detection
-    jax_geometry.py        JaxGeometry: any JAX map with a flat parameter vector
   solver/
     stokes.py              StokesObject: assembly, solve, Jacobian, forward/adjoint_gradient
     multipart.py           block system for Composite shapes
@@ -469,12 +460,4 @@ src/galerkin_stokes/
     interactive.py         interact() sliders, rotate/pan/zoom hints
     physics.py             StokesFlow (traction, velocity, pressure), physics plots,
                            irreducible parts of G and H
-  legacy/                  optimize_shape, JaxGeometry, SurfaceMapGeometry, harmonic_helix
 ```
-
-The module paths from before the subpackages still import, as aliases of
-the same modules: `galerkin_stokes.shapes` is `galerkin_stokes.geometry.shapes`,
-`galerkin_stokes.optimization` is `galerkin_stokes.optimizer`,
-`galerkin_stokes.invariants` is `galerkin_stokes.optimizer.objectives`,
-`galerkin_stokes.visualize` is `galerkin_stokes.viz.physics`, and
-`galerkin_stokes.optimize` is `galerkin_stokes.solver.problem`.

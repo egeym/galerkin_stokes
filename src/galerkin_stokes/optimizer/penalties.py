@@ -9,7 +9,7 @@ On the embedded surface:
     MaxExtension      squared hinge on points farther than r_max from the mean point
     MinGap            squared hinge on node distances between different parts
 On the parameters:
-    Sobolev           [ell (ell + 1)]**s weighted harmonic coefficients (was Roughness)
+    Sobolev           [ell (ell + 1)]**s weighted harmonic coefficients
     Proximal          |p - reference|**2
     ParameterPenalty  any JAX function of the named Params
 
@@ -94,7 +94,7 @@ class Sobolev(Penalty):
     The squared H^s Sobolev seminorm of the radial perturbation. Works for
     any shape (or composite part) with a coefficients parameter and
     shape_modes, such as RadialHarmonic. s = 1 is a Dirichlet (area
-    excess) proxy and s = 2 a bending proxy. Roughness is the old name.
+    excess) proxy and s = 2 a bending proxy.
     """
 
     def __init__(self, weight=1e-3, s=2):
@@ -117,7 +117,6 @@ class Sobolev(Penalty):
         return value
 
 
-Roughness = Sobolev   # the name before the optimizer subpackage
 
 
 class Proximal(Penalty):
@@ -148,5 +147,5 @@ def _nodes(optimizer):
         jnp.asarray(solver.weights)
 
 
-__all__ = ["Penalty", "MaxExtension", "MinGap", "Sobolev", "Roughness", "Proximal",
+__all__ = ["Penalty", "MaxExtension", "MinGap", "Sobolev", "Proximal",
            "ParameterPenalty"]

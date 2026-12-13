@@ -6,7 +6,7 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-from galerkin_stokes import StokesObject  # noqa: E402
+from galerkin_stokes.solver import StokesObject  # noqa: E402
 from galerkin_stokes.optimizer.objectives import covariant, norm, trace  # noqa: E402
 from galerkin_stokes.solver.problem import center_of_reaction, shift_origin  # noqa: E402
 from galerkin_stokes.optimizer import (  # noqa: E402
@@ -76,7 +76,7 @@ def test_penalties_have_exact_gradients():
 
 @pytest.mark.parametrize("kind", ["radial", "composite"])
 def test_adjoint_gradient_matches_full_jacobian(kind):
-    from galerkin_stokes import RadialHarmonicGeometry
+    from galerkin_stokes.geometry import RadialHarmonicGeometry
 
     rng = np.random.default_rng(0)
     if kind == "radial":
@@ -218,10 +218,3 @@ def test_result_save_load_and_history_plot(tmp_path):
     result.plot_history().figure.savefig(tmp_path / "history.png")
     with pytest.raises(ValueError, match="parameters"):
         type(result).load(tmp_path / "run.npz", Rod(2.0, 0.3))
-
-
-def test_legacy_keywords_warn_and_jacobian_alias():
-    with pytest.warns(DeprecationWarning, match="geometry="):
-        solver = StokesObject(shape_L=1, response_L=2, **FAST)
-    _, jacobian = solver.solve(np.zeros(3), jacobian=True)
-    assert solver.jacobian is jacobian and solver.harmonic_jacobian is jacobian

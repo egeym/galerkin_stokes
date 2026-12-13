@@ -6,8 +6,9 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from galerkin_stokes import (Composite, Helix, OptimizationResult, Rod, StokesObject,  # noqa: E402
-                             rotation)
+from galerkin_stokes.geometry import Composite, Helix, Rod, rotation  # noqa: E402
+from galerkin_stokes.optimizer import OptimizationResult  # noqa: E402
+from galerkin_stokes.solver import StokesObject  # noqa: E402
 from galerkin_stokes.viz.bodyview import _changes, _rotation_angle_axis, _Scene  # noqa: E402
 
 
@@ -29,7 +30,6 @@ def test_show_3d_and_ortho(two_rods):
     assert "separation = [0.8 0.  2.5]" in figure_text and "check: ok" in figure_text
     fig = two_rods.show(views="ortho", mesh=True)
     assert len(fig.axes) == 4
-    assert two_rods.plot().name == "3d"            # alias
     with pytest.raises(ValueError):
         two_rods.show(views="iso")
     with pytest.raises(ValueError):

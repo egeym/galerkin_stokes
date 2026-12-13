@@ -7,7 +7,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from galerkin_stokes import Ellipsoid, Helix, RadialHarmonic, Rod, Sphere, StokesObject  # noqa: E402
+from galerkin_stokes.geometry import Ellipsoid, Helix, RadialHarmonic, Rod, Sphere  # noqa: E402
+from galerkin_stokes.solver import StokesObject  # noqa: E402
 from galerkin_stokes.geometry.assembly import Param  # noqa: E402
 from galerkin_stokes.viz.bodyview import _Scene  # noqa: E402
 

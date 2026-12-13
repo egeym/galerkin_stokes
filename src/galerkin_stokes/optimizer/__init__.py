@@ -31,13 +31,13 @@ if TYPE_CHECKING:   # static imports so editors see the names and their docstrin
                                                       trace)
     from galerkin_stokes.optimizer.penalties import (MaxExtension, MinGap,
                                                      ParameterPenalty, Penalty, Proximal,
-                                                     Roughness, Sobolev)
+                                                     Sobolev)
 
 __getattr__, __dir__, __all__ = lazy(__name__, {
     "core": ("OptimizationResult", "StokesOptimizer"),
     "penalties": ("MaxExtension", "MinGap", "ParameterPenalty", "Penalty", "Proximal",
-                  "Roughness", "Sobolev"),
+                  "Sobolev"),
     "objectives": ("DELTA", "EPS", "Covariant", "contract", "covariant", "det",
                    "eigenvalues", "norm", "trace"),
     "gauge": ("gauge_directions",),
-}, submodules=("core", "gauge", "objectives", "penalties"), hidden=("Roughness",))
+}, submodules=("core", "gauge", "objectives", "penalties"))

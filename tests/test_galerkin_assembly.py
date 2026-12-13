@@ -6,14 +6,15 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from galerkin_stokes import (Composite, Helix, Param, Rod, Sphere, StokesObject,  # noqa: E402
-                             StokesOptimizer, array, chain, covariant, mirror, ring, rotation,
-                             trace)
+from galerkin_stokes.geometry import (  # noqa: E402
+    Composite, Helix, Param, Rod, Sphere, array, chain, mirror, ring, rotation)
+from galerkin_stokes.solver import StokesObject  # noqa: E402
+from galerkin_stokes.optimizer import StokesOptimizer, covariant, trace  # noqa: E402
 
 DIRECTIONS = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.6, 0.0, 0.8], [0.0, -0.6, 0.8]])
 
 
-def legacy_two_rods():
+def placed_two_rods():
     return Composite({"rod1": Rod(3.0, 0.3), "rod2": Rod(2.0, 0.3)},
                      params={"separation": [0.8, 0.0, 2.5], "angle": 0.6},
                      place=lambda p: {"rod2": (rotation([1, 0, 0], p.angle), p.separation)})
@@ -23,7 +24,7 @@ def test_placement_matches_place_function():
     new = Composite({"rod1": Rod(3.0, 0.3),
                      "rod2": Rod(2.0, 0.3).rotated("x", Param("angle", 0.6))
                      .moved(Param("separation", [0.8, 0.0, 2.5]))})
-    old = legacy_two_rods()
+    old = placed_two_rods()
     assert sorted(new.free_names) == sorted(old.free_names)
     a, b = new.part_points(DIRECTIONS, None), old.part_points(DIRECTIONS, None)
     for key in a:
@@ -65,7 +66,7 @@ def test_names_and_flattening():
     with pytest.raises(ValueError):
         Composite({"x": a + b, "y": c}) + a.named("x_part0")
     with pytest.raises(ValueError):
-        legacy_two_rods() + a
+        placed_two_rods() + a
     with pytest.raises(TypeError):
         Composite([a, 3.0])
 
@@ -141,7 +142,7 @@ def test_mirror_reverses_chirality(capsys):
 
 
 def test_moving_an_old_composite():
-    old = legacy_two_rods()
+    old = placed_two_rods()
     moved = old.moved([0, 0, 1.0])
     a, b = old.part_points(DIRECTIONS, None), moved.part_points(DIRECTIONS, None)
     for key in a:

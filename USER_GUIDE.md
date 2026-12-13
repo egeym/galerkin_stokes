@@ -32,7 +32,7 @@ cd galerkin_stokes                       # the cloned repository
 python -m pip install -e .              # numpy, scipy, jax
 python -m pip install -e ".[all]"       # plus numba, matplotlib, ipywidgets, ipympl, pyvista, psutil
 python -m pip install -e ".[dev]"       # plus pytest and the notebook runners
-pytest -q                               # 141 tests, about 3 minutes, from any folder
+pytest -q                               # 174 tests, about 4 minutes, from any folder
 ```
 
 Then import it from any folder. The extras are `numba` (faster assembly), `viz` (matplotlib plots),
@@ -52,7 +52,6 @@ The package is split into subpackages, one per job:
 | `galerkin_stokes.optimizer.objectives` | `covariant`, `contract`, `trace`, `norm`, `det`, `eigenvalues`, `DELTA`, `EPS` |
 | `galerkin_stokes.viz` | `show`, `compare`, `sweep`, `interact`, `StokesFlow`, `irreducible_parts`, `plot_glyph` |
 | `galerkin_stokes.core` | spherical harmonics, quadrature, affine modes |
-| `galerkin_stokes.legacy` | earlier interfaces |
 
 Use them through one handle, or import from the subpackage that owns a name:
 
@@ -75,10 +74,7 @@ from galerkin_stokes.viz import irreducible_parts, plot_glyph
 
 `gs.optimizer.penalties.Sobolev` and `Sobolev` above are the same class.
 VS Code (Pylance) and Jupyter show each name's signature and docstring on
-hover and in completions through either form. The older flat imports
-(`from galerkin_stokes import Rod, StokesOptimizer, ...`) and module paths
-(`galerkin_stokes.optimization`, `galerkin_stokes.shapes`) still work, so
-existing scripts run unchanged; they are just not listed by tab completion.
+hover and in completions through either form.
 
 Importing the shapes or the optimizer turns on JAX 64-bit floats. The rest of
 your program then uses 64-bit floats too.
@@ -747,7 +743,7 @@ or subtracted when maximizing. Each one has a `weight`.
 |---|---|
 | `MinGap(gap, weight)` | Composite parts closer than `gap` (needs two or more parts) |
 | `MaxExtension(r_max, weight)` | Surface points farther than `r_max` from the shape's mean point |
-| `Sobolev(weight, s=2)` | High harmonic coefficients (the Hˢ seminorm), for `RadialHarmonic` shapes. `Roughness` is the old name. |
+| `Sobolev(weight, s=2)` | High harmonic coefficients (the Hˢ seminorm), for `RadialHarmonic` shapes. |
 | `Proximal(weight, reference=None)` | Distance from the start, or from `reference` |
 | `ParameterPenalty(fn, weight)` | Any JAX function of the named parameters |
 
@@ -1211,6 +1207,3 @@ builds on. `center_of_reaction`, `shift_origin`, `scale_resistance`,
 `galerkin_stokes.geometry.gauge` has the exact rotation and relabeling tools for
 radial shapes. The README's [How it works](README.md#how-it-works) section
 explains all of these.
-
-Earlier interfaces (`optimize_shape`, `JaxGeometry`, `SurfaceMapGeometry`)
-still work and live in `galerkin_stokes.legacy`.

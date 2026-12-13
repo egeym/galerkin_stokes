@@ -6,7 +6,7 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-from galerkin_stokes import StokesObject  # noqa: E402
+from galerkin_stokes.solver import StokesObject  # noqa: E402
 from galerkin_stokes.geometry.shapes import Composite, Rod, Sphere, rotation  # noqa: E402
 
 FAST = dict(source_cache_bytes=0, use_numba=False)

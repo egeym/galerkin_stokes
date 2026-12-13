@@ -6,6 +6,27 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Removed
+- The backward-compatibility layer, since the package has no earlier users to
+  support:
+  - the `galerkin_stokes.legacy` subpackage: `optimize_shape` and
+    `ShapeOptimizationResult` (use `StokesOptimizer`), `JaxGeometry` and
+    `SurfaceMapGeometry` (use `Surface`, or subclass `Geometry`), and the
+    `harmonic_helix` module;
+  - the module paths from before the subpackages (`galerkin_stokes.shapes`,
+    `galerkin_stokes.optimization`, ...) and the flat top-level names
+    (`from galerkin_stokes import Rod`). The top level now holds only the
+    subpackages and `__version__`;
+  - the `StokesObject` keywords `shape_L`, `radius`, `surface` and `mesh`.
+    `geometry` is now the first, required argument;
+  - the aliases `StokesObject.harmonic_jacobian` (use `jacobian`), `Roughness`
+    (use `Sobolev`) and `Shape.plot()` (use `show()`).
+- `geometry.gauge.relabeling_directions` now takes a `Surface`.
+
+### Fixed
+- `Composite` parts' minimum gap is found with a k-d tree. The all-pairs
+  distance array needed about 30 GB for two parts of 36k nodes.
+
 ### Shapes
 - `Surface.symmetry(params)` detects the rotation axes (order 2 to 12, or
   continuous), mirrors and inversion under which the surface map is
@@ -26,8 +47,8 @@ All notable changes to this project are listed here. The format follows
   full shape gradient of a `RadialHarmonic(shape_L=5)` shape (35
   parameters) is 4–6× faster than Numba on a 16-core CPU and 12–27× faster
   on a laptop RTX 5070 (response_L 7, 12, 18: 1.8 s, 10 s, 101 s with Numba;
-  0.36 s, 2.4 s, 16 s on the CPU; 0.14 s, 0.89 s, 3.8 s on the GPU). Other geometries (`RadialHarmonicGeometry`,
-  `SurfaceMapGeometry`, `JaxGeometry`) fall back to Numba, then NumPy;
+  0.36 s, 2.4 s, 16 s on the CPU; 0.14 s, 0.89 s, 3.8 s on the GPU). Other geometries (`RadialHarmonicGeometry` and
+  custom `Geometry` subclasses) fall back to Numba, then NumPy;
   `backend="numba"` or `"numpy"` selects the earlier kernels and `"jax"`
   requires JAX. `solver.backend` reports the choice.
 - The JAX backend computes each target's inner integrals with azimuthal FFTs

@@ -3,7 +3,8 @@
 Get a StokesFlow from a solver and plot from it, or call the solver's
 plot methods, which make one for you:
 
-    from galerkin_stokes import Rod, StokesObject
+    from galerkin_stokes.geometry import Rod
+    from galerkin_stokes.solver import StokesObject
     solver = StokesObject(geometry=Rod(4.0, 0.4), response_L=6)
     flow = solver.flow()                      # one solve, reused by every plot
     flow.plot_traction("Uz")                  # color map of |t| on the surface

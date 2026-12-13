@@ -83,9 +83,16 @@ Write your own shape as a JAX map from unit directions to points:
 from galerkin_stokes.geometry import Surface
 
 peanut = Surface(lambda d, p: d * (1 + p.bulge * d[:, 2:3] ** 2),
-                 {"bulge": 0.4}, degree=4)
+                 {"bulge": 0.8}, degree=4)
 peanut.show()
+peanut.sweep("bulge", [0.2, 0.5, 0.8, 1.2])   # thumbnails, no solve
 ```
+
+Each direction d is stretched by 1 + bulge·z², so the radius is 1 at the
+equator and 1 + bulge at the poles. Above bulge = 0.5 the equator becomes a
+waist:
+
+![The peanut for bulge 0.2, 0.5, 0.8 and 1.2](docs/images/peanut_sweep.png)
 
 `shape.fix("radius")` or `shape.fix(radius=0.2)` holds a parameter constant.
 `shape.free_names` lists the entries of the flat parameter vector.
@@ -147,6 +154,15 @@ wheel.sweep("r", [1.0, 1.5, 2.0])                          # thumbnails, no solv
 R = StokesObject(geometry=two_rods, response_L=5).solve()
 ```
 
+`two_rods.show()` labels every part, placement step and parameter, and
+reports the gap and the check result:
+
+<img src="docs/images/two_rods.png" alt="two_rods.show(): two rods with their parameters, placement and gap" width="560">
+
+`wheel.sweep("r", [1.0, 1.5, 2.0])` previews a parameter without solving:
+
+![A ring of six rods at r = 1, 1.5 and 2](docs/images/wheel_sweep.png)
+
 Parts stay separate surfaces, rigidly joined. This is an assembly, not a
 boolean merge, so parts must not overlap. For placements the methods can't
 express, pass a function: `Composite(parts, params, place=lambda p: ...)`. See the
@@ -199,6 +215,12 @@ solver.plot_resistance()                       # 11x11 heatmap with labeled bloc
 solver.plot_principal_axes()                   # A and C axes, B screw axes
 solver.plot_third_rank("G")                    # vector, deviator and septor parts of G
 ```
+
+<p>
+  <img src="docs/images/traction.png" alt="Traction magnitude on the two rods translating along z" width="32%">
+  <img src="docs/images/flow.png" alt="Flow around the two rods rotating about x, in the yz plane" width="32%">
+  <img src="docs/images/resistance.png" alt="The 11x11 resistance matrix with its Kim-Karrila blocks" width="32%">
+</p>
 
 Every plot reuses one cached solve, `solver.flow()`. That also gives the
 numbers behind the plots: `traction`, `force`, `velocity`, `pressure` and
@@ -489,6 +511,7 @@ close to the surface.
 pyproject.toml, LICENSE (BSD-3-Clause), CITATION.cff, CHANGELOG.md
 README.md, USER_GUIDE.md
 examples/getting_started.ipynb
+docs/images/               README figures; docs/make_images.py regenerates them
 tests/                     pytest suite
 src/galerkin_stokes/
   __init__.py              import galerkin_stokes as gs; gs.geometry, gs.optimizer, ...

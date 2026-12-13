@@ -689,12 +689,13 @@ class Surface(Shape, Geometry):
     solve(params) with None, a partial dict such as {"length": 5.0}, or a
     flat vector in free_names order.
 
-    Example, a peanut whose waist is a parameter:
+    Example, a peanut whose waist is a parameter (it has a waist for
+    bulge > 0.5 and is egg-shaped below):
 
         peanut = Surface(lambda d, p: d * (1 + p.bulge * d[:, 2:3] ** 2),
-                         {"bulge": 0.4}, degree=4)
+                         {"bulge": 0.8}, degree=4)
         peanut.check(); peanut.show()
-        StokesObject(geometry=peanut, response_L=6).solve({"bulge": 0.6})
+        StokesObject(geometry=peanut, response_L=6).solve({"bulge": 1.2})
     """
 
     supports_jacobian = True

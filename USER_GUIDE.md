@@ -241,7 +241,7 @@ shape (n, 3) and named parameters `p`, and returns points of shape (n, 3).
 ```python
 peanut = Surface(
     lambda d, p: d * (1 + p.bulge * d[:, 2:3] ** 2) * p.size,
-    {"bulge": 0.4, "size": 1.0},
+    {"bulge": 0.8, "size": 1.0},
     degree=4,
     name="peanut",
 )

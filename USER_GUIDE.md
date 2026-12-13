@@ -28,7 +28,7 @@ Contents
 You need Python 3.10 or newer.
 
 ```sh
-cd /path/to/galerkin_stokes
+cd galerkin_stokes                       # the cloned repository
 python -m pip install -e .              # numpy, scipy, jax
 python -m pip install -e ".[all]"       # plus numba, matplotlib, ipywidgets, ipympl, pyvista, psutil
 python -m pip install -e ".[dev]"       # plus pytest and the notebook runners
